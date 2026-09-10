@@ -12,6 +12,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import SystemConfiguration
 import CVDShim
 import Darwin
 import Foundation
@@ -91,6 +92,45 @@ func lanAddresses() -> [String] {
         p = cur.ifa_next
     }
     return result
+}
+
+/// The IPv4 address of macOS's primary interface — the one the default route
+/// uses, i.e. the highest-ranked connected service in System Settings →
+/// Network. nil when macOS has no primary interface.
+func primaryAddress() -> String? {
+    guard let store = SCDynamicStoreCreate(nil, "secondscreen-sender" as CFString, nil, nil),
+          let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+          let ifname = global["PrimaryInterface"] as? String,
+          let iface = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(ifname)/IPv4" as CFString) as? [String: Any],
+          let addrs = iface["Addresses"] as? [String]
+    else { return nil }
+    return addrs.first
+}
+
+/// The address we want a TouchPad to dial: a wired interface if one is up
+/// with an address, else the primary interface. Wired beats primary because
+/// a laptop's primary service is usually Wi-Fi even with a cable plugged in
+/// (macOS ranks services, not links), and a static stream to a TouchPad is
+/// exactly what a wired link is for. Interface order is no substitute:
+/// `en0` is the wired port on a desktop Mac but Wi-Fi on a laptop, and
+/// VMware's vmnet bridges carry private addresses too — SystemConfiguration
+/// types the real ports (Ethernet vs IEEE80211) and doesn't list the vmnets.
+/// Among several wired ports, the primary wins if it is one of them.
+func preferredAddress() -> String? {
+    let primary = primaryAddress()
+    guard let store = SCDynamicStoreCreate(nil, "secondscreen-sender" as CFString, nil, nil),
+          let all = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface]
+    else { return primary }
+    var wired = [String]()  // addresses, in hardware-port order
+    for iface in all where SCNetworkInterfaceGetInterfaceType(iface) == kSCNetworkInterfaceTypeEthernet {
+        guard let bsd = SCNetworkInterfaceGetBSDName(iface) as String?,
+              let v4 = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(bsd)/IPv4" as CFString) as? [String: Any],
+              let addrs = v4["Addresses"] as? [String], let a = addrs.first
+        else { continue }  // no IPv4 state: cable out or unconfigured
+        wired.append(a)
+    }
+    if let primary, wired.contains(primary) { return primary }
+    return wired.first ?? primary
 }
 
 let opts = parseArgs()
@@ -173,7 +213,7 @@ if !axOK {
 }
 
 let ips = lanAddresses().filter { $0.hasPrefix("192.168.") || $0.hasPrefix("10.") || $0.hasPrefix("172.") }
-if let ip = ips.first {
+if let ip = preferredAddress() ?? ips.first {
     print("point the TouchPad here:  grep -v '^host=' /media/internal/secondscreen.conf 2>/dev/null > /tmp/ss.conf; echo \"host=\(ip)\" >> /tmp/ss.conf; mv /tmp/ss.conf /media/internal/secondscreen.conf")
     if ips.count > 1 { print("(all LAN addresses: \(ips.joined(separator: ", ")))") }
 }
@@ -197,7 +237,7 @@ if let idx = opts.mirrorDisplay {
 _ = virtualDisplay
 
 if opts.autolaunch {
-    let ip = ips.first
+    let ip = preferredAddress() ?? ips.first
     let port = opts.port
     Thread { autolaunchReceiver(hostIP: ip, port: port) }.start()
 }

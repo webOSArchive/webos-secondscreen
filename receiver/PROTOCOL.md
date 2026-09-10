@@ -21,10 +21,14 @@ offset  size  field
 | `A`  | reserved | audio chunk (Phase 2) |
 | `P`  | empty | ping / keepalive (client ignores) |
 | `Y`  | `"SSND"`, u8 protocol_version, u8 name_len, name bytes (UTF-8, ≤ 63) | answer to a `Q` probe: yes, I'm a sender, and this is my name |
-| `V`  | u8 protocol_version, u8 client_ping_secs | v2: capability advert, sent at the start of a session before the first frame, and again immediately after any `Y` |
+| `V`  | u8 protocol_version, u8 client_ping_secs, optionally 4 bytes preferred IPv4 address | v2: capability advert, sent at the start of a session before the first frame, and again immediately after any `Y`. The address (since 0.3.2) is the one the server wants the client to dial next time — see Discovery |
 
 The server should apply **latest-frame-wins** on send: keep a 1-slot queue
 and drop stale frames rather than letting TCP backpressure grow latency.
+
+It should also send a first frame as soon as a session opens rather than
+waiting for the screen to change. A capture API that reports only changes
+leaves a reconnected client blank for as long as the display is static.
 
 **Liveness:** the server must send *something* at least every 3 s — a
 frame, or a `P` ping when the screen is static. The client drops the
@@ -58,6 +62,11 @@ That last rule is what makes the version mix safe, in both directions:
 Neither side may infer the other's version from the `H`/`Y`
 protocol_version byte for this purpose — it is diagnostic only, and has
 never been compared to anything. `V` and the first `P` are the signals.
+
+The client must keep that interval on a clock of its own, not answer
+whenever the server's traffic happens to wake it: paced off inbound data,
+the heartbeat inherits every stall in that data and misses the deadline on
+a healthy link. That was most of the 0.3.1 receiver's drop-outs.
 
 The advert is repeated after a `Y` because a discovering client reads the
 socket with its own handshake loop until the `Y` lands, and so has already
@@ -121,6 +130,22 @@ Sweep rate decays with the age of the disconnection — every 15 s for the
 first four minutes, every 30 s through the seventh, then 1/min — and
 stops entirely while the screensaver is up. The clock restarts when a
 link carries traffic or the user dismisses the screensaver.
+
+No sweep runs within 30 s of a link that carried traffic dropping. The
+address was good seconds ago, so a failed redial then is the server's
+single-client teardown, not a move — and a server answers probes on every
+interface it has, so a sweep there can adopt a different address of the
+same machine and persist it.
+
+A server with several interfaces answers probes on all of them, so a sweep
+adopts whichever answered first. Since 0.3.2 the `V` advert may end with
+the server's preferred address — a wired interface if one is up, else its
+primary interface — and a client that isn't pinned to a host saves it for
+its next dial. It never moves the live link: the link works, and moving it
+would cost the server a capture restart. It ignores a preference for an
+address it has just failed to reach, so an unreachable interface can't trap
+it in a fail-then-sweep loop; a legitimate address change still heals,
+because the server then names its new address.
 
 A completed TCP handshake does not count as progress. A sleeping Mac
 accepts out of its listen backlog and then says nothing, so the receiver

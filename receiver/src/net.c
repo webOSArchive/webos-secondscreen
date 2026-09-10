@@ -62,6 +62,16 @@
  * of its budget in the minute it matters most. */
 #define DISCOVER_AFTER_FAILS 1
 
+/* ...except straight after a link that carried traffic. The address was
+ * good seconds ago, and a failed redial then is almost always the sender
+ * still tearing down its single-client session, not a Mac that moved.
+ * Sweeping inside that window turned a one-second race into a permanent
+ * retarget: the Mac answers probes on every interface, so the sweep
+ * adopted its WiFi address over the wired one the conf named, saved it,
+ * and put the stream on a second wireless hop (2026-09-10). Keep
+ * redialling the known address this long before searching. */
+#define REDIAL_GRACE_MS 30000u
+
 /* The server sends something at least every 3s ('P' ping when the screen
  * is static). A sleeping Mac leaves the TCP link half-open — no FIN, no
  * RST, recv blocks forever — so silence is the only dead-peer signal. */
@@ -73,6 +83,15 @@
  * that just adds dead air to every reconnect, so the first read gets a
  * tighter one; it is raised the moment anything arrives. */
 #define FIRST_RX_TIMEOUT_S 5
+
+/* How often a blocked recv() surfaces. Those two deadlines used to be the
+ * socket's SO_RCVTIMEO, so the net thread only ever woke when data
+ * arrived — and the heartbeat rode on that wake. When the sender's
+ * traffic went quiet for 7-9s (measured 2026-09-10), our heartbeat went
+ * quiet with it and the sender hung up on a healthy link: 25 of that
+ * day's 31 drops. Now recv() wakes on this tick regardless, the deadlines
+ * count from the last byte, and the heartbeat keeps its own time. */
+#define RX_TICK_MS 500
 
 /* dial target — s_target_mx guarded: the main thread may retarget it
  * (config self-heal) while the net thread is between dial attempts */
@@ -93,6 +112,10 @@ static volatile unsigned s_sweep_epoch;
 static pthread_mutex_t s_disc_mx = PTHREAD_MUTEX_INITIALIZER;
 static char s_disc_host[128];
 static int  s_disc_pending;
+
+/* net thread only: the last address a dial failed to reach, so a sender
+ * preference naming it can't send us straight back — see take_preference() */
+static char s_last_failed[128];
 
 static volatile int s_run;
 static volatile int s_connected;
@@ -115,8 +138,10 @@ static void mark_rx(void)
     pthread_mutex_unlock(&s_rx_mx);
 }
 
-/* net thread only: the deadline currently armed on the socket */
+/* net thread only: the silence deadline in force, and when the last byte
+ * of any kind arrived — see RX_TICK_MS */
 static int s_rx_timeout_s = FIRST_RX_TIMEOUT_S;
+static uint32_t s_last_byte;
 
 /* Heartbeat on the back-channel, net thread only, re-armed per connection.
  * Zero until a sender asks for one with a 'V' advert, which is what keeps
@@ -130,19 +155,34 @@ static uint8_t *s_frame;
 static size_t   s_frame_len, s_frame_cap;
 static uint32_t s_seq, s_taken_seq;
 
+static uint32_t now_ms(void);
+static void heartbeat_tick(void);
+
+/* Reads exactly n bytes. recv() surfaces every RX_TICK_MS even when
+ * nothing arrives, so the heartbeat keeps time mid-frame and through a
+ * silent stretch alike; the link is only declared dead once no byte at
+ * all has arrived for the current deadline. */
 static int read_full(int fd, void *p, size_t n)
 {
     uint8_t *b = p;
     while (n > 0) {
         ssize_t r = recv(fd, b, n, 0);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        if (r > 0) {
+            s_last_byte = now_ms();
+            b += r; n -= (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!s_run) return -1;
+            if (now_ms() - s_last_byte >= (uint32_t)s_rx_timeout_s * 1000u) {
                 fprintf(stderr, "net: no traffic for %ds, assuming dead link\n",
                         s_rx_timeout_s);
+                return -1;
+            }
+        } else {
             return -1;
         }
-        b += r; n -= (size_t)r;
+        heartbeat_tick();
     }
     return 0;
 }
@@ -167,6 +207,19 @@ static void send_msg(uint8_t type, const uint8_t *payload, uint32_t len)
     pthread_mutex_unlock(&s_send_mx);
 }
 
+/* Called from read_full() on every wake — a received chunk or an
+ * RX_TICK_MS expiry — so the interval holds whatever the sender is doing. */
+static void heartbeat_tick(void)
+{
+    uint32_t t;
+    if (!s_ping_ms) return;
+    t = now_ms();
+    if (t - s_last_ping >= s_ping_ms) {
+        send_msg('P', NULL, 0);
+        s_last_ping = t;
+    }
+}
+
 static void send_hello(void)
 {
     uint8_t p[5];
@@ -176,19 +229,14 @@ static void send_hello(void)
     send_msg('H', p, 5);
 }
 
-static void set_rx_timeout(int fd, int secs)
-{
-    struct timeval tv;
-    tv.tv_sec = secs; tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    s_rx_timeout_s = secs;
-}
-
 static void tune_socket(int fd)
 {
     int one = 1;
+    struct timeval tv;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    set_rx_timeout(fd, FIRST_RX_TIMEOUT_S);
+    tv.tv_sec = 0; tv.tv_usec = RX_TICK_MS * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    s_rx_timeout_s = FIRST_RX_TIMEOUT_S;
 }
 
 /* connect() with a bounded wait, leaving the socket blocking on success */
@@ -280,9 +328,10 @@ static unsigned sweep_interval_ms(uint32_t elapsed)
 }
 
 static int should_sweep(int fails, uint32_t now, uint32_t ep_start,
-                        uint32_t last_sweep, int swept)
+                        uint32_t last_sweep, int swept, int known_good)
 {
     if (!s_discover || s_sweep_paused) return 0;
+    if (known_good && now - ep_start < REDIAL_GRACE_MS) return 0;
     if (fails < DISCOVER_AFTER_FAILS) return 0;
     if (!swept) return 1;                   /* first of the episode */
     return now - last_sweep >= sweep_interval_ms(now - ep_start);
@@ -353,11 +402,43 @@ static void retry_wait(unsigned ms, unsigned epoch)
     }
 }
 
+/* The connected sender named the address it wants us on: a wired
+ * interface if it has one up, else its macOS primary (since 0.3.2,
+ * trailing the 'V' advert). A sweep adopts
+ * whichever of the Mac's interfaces answered first — on 2026-09-10 that
+ * was its WiFi over the wired port the conf named — and this is how the
+ * target finds its way back. Next dial only: the live link works, and
+ * moving it would cost the sender a capture restart. */
+static void take_preference(const uint8_t *a, const char *cur, int port)
+{
+    char pref[INET_ADDRSTRLEN];
+
+    if (!s_discover) return;   /* a pinned host is the user's call */
+    if (!(a[0] | a[1] | a[2] | a[3])) return;
+    snprintf(pref, sizeof pref, "%u.%u.%u.%u", (unsigned)a[0], (unsigned)a[1],
+             (unsigned)a[2], (unsigned)a[3]);
+    if (strcmp(pref, cur) == 0) return;
+    if (strcmp(pref, s_last_failed) == 0) {
+        /* ...unless it has just failed to answer us: an interface that is
+         * unreachable from here would otherwise cost every outage a grace
+         * window and a sweep, forever */
+        fprintf(stderr, "net: sender prefers %s, which just failed to answer; staying on %s\n",
+                pref, cur);
+        return;
+    }
+    net_set_target(pref, port);
+    pthread_mutex_lock(&s_disc_mx);
+    memcpy(s_disc_host, pref, sizeof pref);
+    s_disc_pending = NET_DISC_PREFERRED;
+    pthread_mutex_unlock(&s_disc_mx);
+}
+
 static void *net_thread(void *arg)
 {
     uint8_t *scratch = NULL;
     size_t scratch_cap = 0;
     int fails = 0, swept = 0, silents = 0;
+    int known_good = 0;   /* this episode began when a working link dropped */
     uint32_t ep_start = now_ms(), last_sweep = 0;
     unsigned epoch = s_sweep_epoch;
     (void)arg;
@@ -374,6 +455,7 @@ static void *net_thread(void *arg)
             fails = 0;
             swept = 0;
             silents = 0;
+            known_good = 0;   /* long past any teardown race */
             ep_start = now_ms();
         }
 
@@ -389,7 +471,9 @@ static void *net_thread(void *arg)
         if (fd < 0) {
             fails++;
             fprintf(stderr, "net: connect %s:%d failed, retrying\n", host, port);
-            if (should_sweep(fails, now, ep_start, last_sweep, swept)) {
+            memcpy(s_last_failed, host, sizeof s_last_failed);
+            if (should_sweep(fails, now, ep_start, last_sweep, swept,
+                             known_good)) {
                 char found[128];
                 last_sweep = now;
                 swept = 1;
@@ -403,7 +487,7 @@ static void *net_thread(void *arg)
                     memcpy(host, found, sizeof host);
                     pthread_mutex_lock(&s_disc_mx);
                     memcpy(s_disc_host, found, sizeof s_disc_host);
-                    s_disc_pending = 1;
+                    s_disc_pending = NET_DISC_SWEEP;
                     pthread_mutex_unlock(&s_disc_mx);
                 }
             }
@@ -419,6 +503,8 @@ static void *net_thread(void *arg)
          * how one idle hour turned into 198 subnet scans. Only traffic
          * ends the episode; see the carried check below. */
         fprintf(stderr, "net: connected to %s:%d\n", host, port);
+        s_last_byte = now_ms();
+        if (strcmp(s_last_failed, host) == 0) s_last_failed[0] = 0;
         pthread_mutex_lock(&s_send_mx);
         s_fd = fd;
         pthread_mutex_unlock(&s_send_mx);
@@ -437,7 +523,7 @@ static void *net_thread(void *arg)
                  * before a slow frame can trip over it */
                 carried = 1;
                 silents = 0;
-                set_rx_timeout(fd, RECV_TIMEOUT_S);
+                s_rx_timeout_s = RECV_TIMEOUT_S;
             }
             len = ((uint32_t)hdr[1] << 24) | ((uint32_t)hdr[2] << 16) |
                   ((uint32_t)hdr[3] << 8) | hdr[4];
@@ -475,20 +561,11 @@ static void *net_thread(void *arg)
                     send_msg('P', NULL, 0);
                     s_last_ping = now_ms();
                 }
+                if (len >= 6)
+                    take_preference(scratch + 2, host, port);
             }
-            /* 'P' ping and unknown types: ignored */
-
-            /* Heartbeat, so the sender can tell a receiver that walked out
-             * of WiFi range from one that is simply not being touched. The
-             * sender owes us traffic every 3s, so this loop wakes often
-             * enough to keep the interval without a timer of its own. */
-            if (s_ping_ms) {
-                uint32_t t = now_ms();
-                if (t - s_last_ping >= s_ping_ms) {
-                    send_msg('P', NULL, 0);
-                    s_last_ping = t;
-                }
-            }
+            /* 'P' ping and unknown types: ignored. Our own heartbeat goes
+             * out from read_full(), on its own clock. */
         }
 
         s_connected = 0;
@@ -500,9 +577,11 @@ static void *net_thread(void *arg)
         if (carried) {
             /* a link that really carried frames: the address is good and
              * the sender was genuinely there, so the next outage starts
-             * from a clean slate — quick retry, fast sweep phase again */
+             * from a clean slate — quick retry, then the fast sweep phase
+             * once REDIAL_GRACE_MS has passed */
             fails = 0;
             swept = 0;
+            known_good = 1;
             ep_start = now_ms();
             fprintf(stderr, "net: disconnected\n");
             if (s_run) retry_wait(RETRY_MS_MIN, epoch);

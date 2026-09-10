@@ -38,9 +38,13 @@ void net_set_discovery(int enabled);
  * backoff, so dismissing the saver retries immediately. */
 void net_set_sweep_paused(int paused);
 
-/* Non-zero once after discovery has retargeted the client, filling host[]
- * with what it found — main persists that to the config file so the
- * self-heal poll doesn't drag the target back to the stale address. */
+/* Non-zero once after the client has been retargeted, filling host[] with
+ * the new address: NET_DISC_SWEEP when discovery found a sender,
+ * NET_DISC_PREFERRED when the connected sender named the address it wants
+ * us on next time. main persists it to the config file so the self-heal
+ * poll doesn't drag the target back to the old address. */
+#define NET_DISC_SWEEP     1
+#define NET_DISC_PREFERRED 2
 int net_take_discovered(char *host, size_t hostlen);
 
 /* Latest-frame-wins hand-off: if a JPEG newer than the last take is

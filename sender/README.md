@@ -157,6 +157,20 @@ it.
 - The client socket carries a 1 s `SO_RCVTIMEO` purely so the reader thread
   surfaces to run that check; `readFull()` loops straight over an expiry
   and never treats it as an error.
+- Each session sends a screenshot as its first frame
+  (`CaptureEngine.snapshot()`, macOS 14+). ScreenCaptureKit only delivers a
+  frame when the screen changes, so without it a receiver reconnecting to a
+  static slide got nothing until someone touched it.
+- A session holds a `.userInitiatedAllowingIdleSystemSleep` activity so App
+  Nap can't stretch the 3 s keepalive timer. Idle system sleep is still
+  allowed.
+- Every `V` advert names this Mac's preferred address
+  (`preferredAddress()` in `main.swift`): a wired interface that is up with
+  an address, else the macOS primary interface. USB autolaunch writes the
+  same address into the receiver's conf. Wired first because a laptop's
+  primary service is usually Wi-Fi even with a cable in. Interface order is
+  no substitute: `en0` is the wired port on a desktop Mac but WiFi on a
+  laptop, and VMware's vmnet adapters carry private addresses too.
 - Measured (Intel Mac, 2560×1440 → 1024×576, quality 0.6): encode
   ~8 ms/frame, ~60 KB/frame, ~12 Mbps at 25 fps; receiver renders ~20 fps
   (device JPEG decode is the ceiling on busy desktop content).

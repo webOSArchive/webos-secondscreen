@@ -132,16 +132,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             outH = 768
         }
 
-        let cfg = SCStreamConfiguration()
-        cfg.width = outW
-        cfg.height = outH
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.queueDepth = 6
-        cfg.showsCursor = true
-
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+        let s = SCStream(filter: filter, configuration: streamConfig(), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
 
         var err: Error?
@@ -154,6 +146,37 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         if let err { throw err }
         stream = s
         mailbox.reopen()
+    }
+
+    private func streamConfig() -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        cfg.width = outW
+        cfg.height = outH
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.queueDepth = 6
+        cfg.showsCursor = true
+        return cfg
+    }
+
+    /// One frame of whatever is on screen now, changed or not — the stream
+    /// only reports changes, which on a static slide is nothing at all.
+    /// Call after start(). nil before macOS 14 (no screenshot API), or if
+    /// the grab fails or takes too long.
+    func snapshot() -> CVPixelBuffer? {
+        guard #available(macOS 14.0, *) else { return nil }
+        guard let display else { return nil }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        var out: CVPixelBuffer?
+        let sem = DispatchSemaphore(value: 0)
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter,
+                                                configuration: streamConfig()) { sb, e in
+            if let e { log("initial frame: \(e.localizedDescription)") }
+            out = sb.flatMap { CMSampleBufferGetImageBuffer($0) }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 2) == .success else { return nil }
+        return out
     }
 
     func stop() {

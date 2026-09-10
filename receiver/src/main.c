@@ -57,6 +57,15 @@
 #define IDLE_EXIT_MS  (60u * 60u * 1000u)
 #define CONF_POLL_MS  60000u
 
+/* Keep the last frame up through an outage this short. On the static
+ * slides this app mostly shows it is still exactly what the Mac is
+ * displaying, and a typical drop reconnects within a few seconds —
+ * swapping to the waiting screen made each one a visible outage. Counted
+ * from the last message, like every liveness check here: past our own
+ * 10 s dead-link deadline plus a reconnect, the waiting screen is the
+ * honest thing to show. */
+#define FRAME_HOLD_MS 15000u
+
 /* Screensaver: bounce the app icon on black after this long without a
  * connection (touch wakes it and resets the idle-exit clock) */
 #define SAVER_MS      (10u * 60u * 1000u)
@@ -438,12 +447,16 @@ int main(int argc, char *argv[])
         }
 
         {
-            /* the sweep found the Mac: persist it, and keep our own copy in
-             * step so the conf poll below doesn't retarget back to the
-             * address that just failed */
+            /* the sweep found the Mac, or the Mac named the address it
+             * wants: persist it, and keep our own copy in step so the conf
+             * poll below doesn't retarget back to the old address */
             char dh[128];
-            if (net_take_discovered(dh, sizeof dh)) {
-                fprintf(stderr, "discovered sender at %s, saving to config\n", dh);
+            int why = net_take_discovered(dh, sizeof dh);
+            if (why) {
+                if (why == NET_DISC_PREFERRED)
+                    fprintf(stderr, "sender prefers %s, saving to config for the next connection\n", dh);
+                else
+                    fprintf(stderr, "discovered sender at %s, saving to config\n", dh);
                 memcpy(host, dh, sizeof host);
                 save_config_host(host);
             }
@@ -546,12 +559,15 @@ int main(int argc, char *argv[])
             }
         }
 
-        /* a dead connection means the last stream frame is stale —
-         * fall back to the embedded waiting screen */
-        if (!prompt && have_frame && !net_connected()) {
-            show_waiting();
-            have_frame = 0;
-            dirty = 1;
+        /* nothing from the sender for longer than a reconnect takes:
+         * the last frame is stale, fall back to the waiting screen */
+        if (!prompt && have_frame) {
+            uint32_t age = net_rx_age_ms();
+            if (age != NET_RX_NEVER && age > FRAME_HOLD_MS) {
+                show_waiting();
+                have_frame = 0;
+                dirty = 1;
+            }
         }
 
         /* Sweeping while the saver is up buys nothing — nobody is watching,

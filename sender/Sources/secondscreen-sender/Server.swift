@@ -215,16 +215,48 @@ final class ClientSession {
     /// understands `V` starts heartbeating, which is why an old one never sees
     /// an unknown-message storm from us.
     private func sendAdvert() -> Bool {
-        sendFramed(UInt8(ascii: "V"), Data([PROTO_VERSION, CLIENT_PING_S]))
+        var payload = Data([PROTO_VERSION, CLIENT_PING_S])
+        // Since 0.3.2: the address we want the receiver to dial next time —
+        // a wired interface if we have one up, else the primary. A sweep
+        // adopts whichever of our interfaces answered first — on 2026-09-10
+        // that was this Mac's WiFi over its wired port. Read fresh each
+        // session so a new DHCP lease is what gets advertised. Older
+        // receivers read two bytes and drain the rest.
+        if let ip = preferredAddress() {
+            let octets = ip.split(separator: ".").compactMap { UInt8($0) }
+            if octets.count == 4 { payload.append(contentsOf: octets) }
+        }
+        return sendFramed(UInt8(ascii: "V"), payload)
     }
 
     @discardableResult
     func run() -> SessionResult {
+        // A menu-bar app with no window is exactly what App Nap throttles,
+        // and App Nap stretches timers — the 3 s keepalive below included.
+        // On 2026-09-10 the receiver saw idle-screen pings land 7-9 s apart;
+        // whether App Nap or the air did that isn't settled, but a live
+        // session is when timer precision is the job. Idle system sleep
+        // stays allowed: this must never keep the Mac awake.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "streaming to a TouchPad")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+
         _ = sendAdvert()          // before any frame
 
         let reader = Thread { self.readLoop() }  // strong: keeps the session alive until recv unblocks
         reader.name = "client-reader"
         reader.start()
+
+        // Paint the receiver straight away. The stream only hands over a
+        // frame when the screen changes, so on a static slide a new session
+        // sent nothing and the TouchPad sat on its waiting screen until a
+        // touch injected a mouse move (2026-09-10). Not counted in `sent`:
+        // the accept-loop backoff asks whether *capture* is producing, and
+        // a screenshot says nothing about that.
+        if let pb = capture.snapshot(), let jpeg = encoder.encode(pb) {
+            _ = sendFramed(UInt8(ascii: "J"), jpeg)
+        }
 
         var sent = 0
         var encodeMS = 0.0

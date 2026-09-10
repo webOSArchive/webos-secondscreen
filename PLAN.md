@@ -37,21 +37,26 @@ TouchPad client, with touch (and keyboard) sent back.
   socket/connect state — a sleeping peer's kernel keeps completing TCP
   handshakes on its own, and half-open sockets never trigger an error
   path. This exact bug bit the project three separate times (see history)
-  before every liveness check was traffic-gated.
+  before every liveness check was traffic-gated. The mirror rule holds
+  for *sending*: a heartbeat keeps its own clock and is never paced by
+  inbound traffic — 0.3.1's was, and stalled whenever that traffic did
+  (round four, 0.3.2).
 
-## Current status (2026-09-02)
+## Current status (2026-09-10)
 
-**0.3.0** is the released pair — sender notarized zip in `sender/dist/`,
-receiver on the App Catalog. **0.3.1 is committed but not built or
-released**: the receiver side compiles clean, the Swift side has only been
-reviewed (no toolchain on the Linux box the work was done on), so it needs
-a Mac build and a hardware pass before it ships. Core product is
-feature-complete and stable for daily use:
+**0.3.1** is the released pair — sender on GitHub Releases, receiver on
+the App Catalog. **0.3.2 is built but not released**: receiver installed
+on the dev TouchPad, sender built on the Mac, and the pair has run about
+two hours with no unplanned drop. It fixes 0.3.1's classroom drop-outs
+(history below). Three recovery paths it adds only act on an unplanned
+reconnect and have not yet been exercised on hardware — see the top of
+the backlog. Core product is feature-complete and stable for daily use:
 
 - Extended virtual desktop (not mirroring), ~20–27 fps MJPEG depending on
   content, touch → mouse.
 - Auto-discovery both ways: USB novacom auto-config + WiFi subnet sweep,
-  rate-limited to avoid tripping router-side scan protection.
+  rate-limited to avoid tripping router-side scan protection. USB only
+  configures and launches the receiver; the stream always rides WiFi.
 - Robustness: dead-peer detection on both sender and receiver, accept-loop
   backoff on capture failure (interruptible immediately on Mac wake),
   idle-exit + screensaver on the receiver, startup update checks on both
@@ -95,7 +100,7 @@ new bug reports or backlog demand.
   now interrupts immediately on Mac wake instead of finishing out a stale
   interval (`NSWorkspace.didWakeNotification` → `DispatchSemaphore`),
   verified on real hardware.
-- **2026-09-02 — 0.3.1 (unreleased):** reconnect latency, after 0.3.0's
+- **2026-09-02 — 0.3.1:** reconnect latency, after 0.3.0's
   rate limiting turned out to have rationed *reconnects* at the same rate
   as sweeps. A dial is one SYN to an address we already believe in; only
   the /24 sweep is what an IDS scores, so the first two minutes after a
@@ -117,9 +122,45 @@ new bug reports or backlog demand.
   message types by length, verified back to the first release). This is the
   liveness bug, round three; see `PROTOCOL.md` for the compatibility
   argument.
+- **2026-09-10 — 0.3.2:** classroom drop-outs. Most were the sender
+  hanging up on a healthy link, because the receiver sent its heartbeat
+  only when inbound data woke its read loop — so it stalled whenever the
+  sender's traffic did. It now keeps its own clock (500 ms `recv()` tick,
+  deadlines counted from the last byte). Reconnects to a static slide
+  stayed blank because ScreenCaptureKit emits nothing for an unchanged
+  screen: the sender now opens each session with a screenshot, and the
+  receiver holds its last frame 15 s. Drops also retargeted the receiver
+  — one failed redial (the sender's single-client teardown race) set off a
+  sweep that adopted the Mac's WiFi address over its wired one — so
+  discovery now waits 30 s after a working link drops, and the sender
+  names its preferred address in `V`. Not established: WiFi power-save as
+  a cause, or App Nap stretching the sender's keepalive (sessions hold an
+  App Nap opt-out as insurance). The keepalive can't be starved by a slow
+  `send()`: `P` and `J` share one ordered stream.
 
 ## Future ideas / backlog
 
+- **Verify 0.3.2's recovery paths on hardware.** The 15 s frame hold,
+  the 30 s discovery grace and the address preference only act on an
+  unplanned reconnect or a mismatched conf. For the preference: point the
+  receiver's conf at the Mac's WiFi address, relaunch, expect
+  `sender prefers <wired>` while the link stays put, and the next
+  reconnect to land on wired.
+- **Open: App Nap or the air?** Idle-screen pings reached the TouchPad
+  7–9 s apart although the sender sends one every 3 s. Only a capture on
+  the Mac side can say which; 0.3.2's App Nap opt-out is untested
+  insurance.
+- **Logs that survive a diagnosis.** The receiver truncates its log on
+  every launch (`fopen(LOG_PATH, "w")` in `main.c`), losing whatever the
+  previous run logged. The sender's log has no dates,
+  so two days' timestamps merge silently, and it is written from two
+  threads without serialisation, so lines arrive out of order.
+- **Virtual display comes up 1×1 on every launch** and needs 3–4
+  re-applies before it takes — the retry is load-bearing, which points at
+  a real race in the `CGVirtualDisplay` setup.
+- A wired port on a network the TouchPad can't reach would still be
+  advertised as preferred. The receiver's just-failed guard limits that
+  to one outage (grace window plus a sweep) before it stops listening.
 - **v2 scope** (deferred from initial release): keyboard support (`K`
   messages — protocol exists, no receiver-side UI yet), audio streaming
   (ScreenCaptureKit system audio → TouchPad ALSA, `A` messages),
@@ -147,3 +188,8 @@ new bug reports or backlog demand.
 - After committing sender changes: rebuild AND reinstall to
   /Applications before testing — a stale running `.app` looks exactly
   like a regression.
+- `tcpdump` is on the device (`/usr/sbin/tcpdump`). novacom mangles
+  quoted filter arguments, so write the BPF to a file on-device and pass
+  `-F`; `-p` keeps it non-promiscuous, and it costs no measurable CPU.
+- While the TouchPad's USB is attached to the Linux VM, the Mac sender's
+  autolaunch can't reach it (logs `autolaunch: no TouchPad on USB`).
