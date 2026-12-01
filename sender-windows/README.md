@@ -40,23 +40,31 @@ windows onto it to put them on the TouchPad.
 
 - **Tap** to click, **double-tap** to double-click, **drag** to drag.
 - The notification-area icon shows what the sender is doing (*Waiting for
-  TouchPad…*, *Streaming to 192.168.x.y*). Right-click it for the log, or to
-  quit.
+  TouchPad…*, *Second screen on 192.168.x.y*, *Mirroring to 192.168.x.y*).
+  Right-click it for the log, or to quit.
 - **Elevated windows don't respond to touches.** Windows doesn't let an
   ordinary app send mouse input to programs running as administrator (that
   protection is called UIPI), and the same applies to the sign-in screen and
   UAC prompts, which also can't be shown on the TouchPad. Use the PC's own
   mouse for those.
-- With no virtual display (if the driver couldn't be installed), the app
-  mirrors your main display instead, letterboxed to fit.
+- **If the TouchPad shows a copy of your main screen** instead of a second
+  one, Windows isn't extending onto the virtual display (Win+P set to
+  *Duplicate* or *PC screen only*, say). A notification says *TouchPad is
+  mirroring this screen*: press **Win+P**
+  and choose **Extend**, and the TouchPad switches over by itself within a
+  few seconds.
+- With no virtual display at all (if the driver couldn't be installed), the
+  app mirrors your main display instead, letterboxed to fit.
 
 ## Uninstall
 
 **Settings → Apps → Installed apps → webOS Second Screen → Uninstall.**
 It removes the app, its firewall rule and sign-in entry, and the virtual
 display driver, but only if this installer put the driver there: a Virtual
-Display Driver you installed yourself is left alone. The driver's settings
-folder `C:\VirtualDisplayDriver` is kept.
+Display Driver you installed yourself is left alone. Two small things stay
+behind: the driver's settings folder `C:\VirtualDisplayDriver`, and the
+installer's log `%ProgramData%\webOSSecondScreen\install.log`, kept in case
+the driver removal needs looking into. Delete either by hand if you like.
 
 ## Building
 

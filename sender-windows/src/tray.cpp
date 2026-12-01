@@ -11,6 +11,7 @@
 static constexpr UINT kTrayMsg = WM_APP + 1;    // icon callbacks
 static constexpr UINT kStatusMsg = WM_APP + 2;  // setStatus() changed the text
 static constexpr UINT kUpdateMsg = WM_APP + 3;  // setUpdateAvailable() was called
+static constexpr UINT kNoticeMsg = WM_APP + 4;  // showNotice() was called
 static constexpr UINT kIconId = 1;
 enum : UINT { kCmdOpenLog = 100, kCmdQuit = 101, kCmdUpdate = 102 };
 
@@ -20,7 +21,9 @@ static HWND g_hwnd = nullptr;
 static std::wstring g_logPath;
 static UINT g_taskbarCreated = 0;
 static std::wstring g_updateTag, g_updateUrl;  // under g_lock
-static bool g_balloonShown = false;            // UI thread only
+static bool g_updateBalloonShown = false;      // UI thread only
+static std::wstring g_noticeTitle, g_noticeText, g_noticeUrl;  // pending notice, under g_lock
+static std::wstring g_balloonUrl;              // what clicking the last balloon opens; UI thread only
 
 static std::wstring fromUtf8(const std::string& s) {
     if (s.empty()) return {};
@@ -43,32 +46,62 @@ void setUpdateAvailable(const std::string& tag, const std::string& pageUrl) {
     if (g_hwnd) PostMessageW(g_hwnd, kUpdateMsg, 0, 0);
 }
 
+void showNotice(const std::string& title, const std::string& text, const std::string& clickUrl) {
+    std::lock_guard<std::mutex> l(g_lock);
+    g_noticeTitle = fromUtf8(title);
+    g_noticeText = fromUtf8(text);
+    g_noticeUrl = fromUtf8(clickUrl);
+    if (g_hwnd) PostMessageW(g_hwnd, kNoticeMsg, 0, 0);
+}
+
+static void openUrl(const std::wstring& url) {
+    if (!url.empty()) ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 static void openUpdatePage() {
     std::wstring url;
     {
         std::lock_guard<std::mutex> l(g_lock);
         url = g_updateUrl;
     }
-    if (!url.empty()) ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    openUrl(url);
 }
 
-static void showUpdateBalloon(HWND hwnd) {
-    std::wstring tag;
-    {
-        std::lock_guard<std::mutex> l(g_lock);
-        tag = g_updateTag;
-    }
-    if (tag.empty() || g_balloonShown) return;
-    g_balloonShown = true;
+/// A Windows notification from the icon. Clicking it opens clickUrl.
+static void showBalloon(HWND hwnd, const std::wstring& title, const std::wstring& text, const std::wstring& clickUrl) {
     NOTIFYICONDATAW nid{sizeof nid};
     nid.hWnd = hwnd;
     nid.uID = kIconId;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
-    wcsncpy_s(nid.szInfoTitle, L"Update available", _TRUNCATE);
-    std::wstring text = L"webOS Second Screen " + tag + L" is out. Click to open the download page.";
+    wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
     wcsncpy_s(nid.szInfo, text.c_str(), _TRUNCATE);
+    g_balloonUrl = clickUrl;
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void showUpdateBalloon(HWND hwnd) {
+    std::wstring tag, url;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        tag = g_updateTag;
+        url = g_updateUrl;
+    }
+    if (tag.empty() || g_updateBalloonShown) return;
+    g_updateBalloonShown = true;
+    showBalloon(hwnd, L"Update available",
+                L"webOS Second Screen " + tag + L" is out. Click to open the download page.", url);
+}
+
+static void showPendingNotice(HWND hwnd) {
+    std::wstring title, text, url;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        title.swap(g_noticeTitle);
+        text.swap(g_noticeText);
+        url.swap(g_noticeUrl);
+    }
+    if (!title.empty()) showBalloon(hwnd, title, text, url);
 }
 
 static std::wstring status() {
@@ -131,11 +164,15 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == NIN_KEYSELECT)
             showMenu(hwnd, GET_X_LPARAM(wp), GET_Y_LPARAM(wp));
         else if (ev == NIN_BALLOONUSERCLICK)
-            openUpdatePage();
+            openUrl(g_balloonUrl);
         return 0;
     }
     if (msg == kUpdateMsg) {
         showUpdateBalloon(hwnd);
+        return 0;
+    }
+    if (msg == kNoticeMsg) {
+        showPendingNotice(hwnd);
         return 0;
     }
     if (msg == kStatusMsg) {
@@ -161,14 +198,17 @@ void runTray(const std::wstring& logPath) {
     // top-level windows hear the TaskbarCreated broadcast.
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"webOS Second Screen", WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
                                 nullptr, wc.hInstance, nullptr);
-    bool pendingUpdate;
+    bool pendingUpdate, pendingNotice;
     {
         std::lock_guard<std::mutex> l(g_lock);
         g_hwnd = hwnd;
         pendingUpdate = !g_updateTag.empty();
+        pendingNotice = !g_noticeTitle.empty();
     }
     updateIcon(hwnd, NIM_ADD);
-    if (pendingUpdate) PostMessageW(hwnd, kUpdateMsg, 0, 0);  // the check finished before the icon existed
+    // Raised before the icon existed (at startup): show them now.
+    if (pendingNotice) PostMessageW(hwnd, kNoticeMsg, 0, 0);
+    if (pendingUpdate) PostMessageW(hwnd, kUpdateMsg, 0, 0);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         TranslateMessage(&m);

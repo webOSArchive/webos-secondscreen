@@ -25,3 +25,7 @@ int uninstallVddDriver();
 
 /// Read-only: what VDD devices exist and which driver package they use.
 int printVddDriverStatus();
+
+/// Read-only, unelevated: is a Virtual Display Driver device installed and
+/// running? (Its monitor may still be left out of the desktop.)
+bool vddDevicePresent();

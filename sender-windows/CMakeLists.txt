@@ -24,6 +24,7 @@ add_executable(secondscreen-sender
     src/tray.cpp
     src/update.cpp
     src/vdd.cpp
+    src/watch.cpp
     res/app.rc
 )
 

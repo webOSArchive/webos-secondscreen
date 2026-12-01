@@ -57,6 +57,10 @@ static std::wstring driverInf(HDEVINFO set, SP_DEVINFO_DATA& d) {
     return {};
 }
 
+bool vddDevicePresent() {
+    return forEachVdd(true, [](HDEVINFO, SP_DEVINFO_DATA&) {}) > 0;
+}
+
 int printVddDriverStatus() {
     int present = forEachVdd(true, [](HDEVINFO, SP_DEVINFO_DATA&) {});
     int all = forEachVdd(false, [&](HDEVINFO set, SP_DEVINFO_DATA& d) {

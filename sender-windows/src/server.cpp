@@ -9,12 +9,14 @@
 #include "canvas.h"
 #include "capture.h"
 #include "cursor.h"
+#include "driver.h"
 #include "encoder.h"
 #include "injector.h"
 #include "log.h"
 #include "netinfo.h"
 #include "tray.h"
 #include "vdd.h"
+#include "watch.h"
 
 #include <atomic>
 #include <cctype>
@@ -53,6 +55,75 @@ static void installWakeObserver() {
     HPOWERNOTIFY h = nullptr;
     if (PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, &params, &h) != ERROR_SUCCESS)
         logMsg("warning: no resume notifications; backoff waits will run their full length");
+}
+
+// --------------------------------------------------------- display layout
+//
+// Which screen a session streams: the VDD second screen when it is part of
+// the desktop (and not --mirror), else a mirrored display. Win+P and the
+// Display settings can take the second screen out of the desktop at any
+// moment (Duplicate, "PC screen only") while the driver stays installed;
+// that state is announced rather than left to look like a silent mirror.
+
+enum class Target { SecondScreen, Mirror };
+
+static const ServerOptions* g_opts = nullptr;
+static std::atomic<unsigned> g_layoutEpoch{0};   // bumped on every settled layout change
+static std::atomic<bool> g_secondScreenOff{false};
+static std::mutex g_sessionLock;                  // guards the three below
+static FrameMailbox* g_activeMailbox = nullptr;   // the running session's, to wake it
+static std::string g_streamingTo;                 // client address, "" when waiting
+static Target g_streamingTarget = Target::Mirror;
+
+static Target wantedTarget() { return !g_opts->mirror && findVirtualDisplay() ? Target::SecondScreen : Target::Mirror; }
+
+static const char* targetName(Target t) { return t == Target::SecondScreen ? "second screen" : "mirroring"; }
+
+static void refreshStatus() {
+    std::string to;
+    Target target;
+    {
+        std::lock_guard<std::mutex> l(g_sessionLock);
+        to = g_streamingTo;
+        target = g_streamingTarget;
+    }
+    const bool off = g_secondScreenOff;
+    // Worded for what the user sees on the TouchPad (a copy of this screen),
+    // not for Windows' state (the virtual monitor left out of the desktop).
+    if (to.empty())
+        setStatus(off ? "Waiting for TouchPad (it will mirror this screen: Win+P → Extend for a second screen)"
+                      : "Waiting for TouchPad…");
+    else if (target == Target::Mirror)
+        setStatus("Mirroring to " + to + (off ? " (Win+P → Extend for a second screen)" : ""));
+    else
+        setStatus("Second screen on " + to);
+}
+
+/// The driver is installed but its monitor isn't part of the desktop.
+/// Announced once each time it goes off; mirroring carries on meanwhile,
+/// which beats a blank TouchPad.
+static void checkSecondScreen() {
+    const bool off = !g_opts->mirror && !findVirtualDisplay() && vddDevicePresent();
+    const bool was = g_secondScreenOff.exchange(off);
+    if (off && !was) {
+        logMsg("virtual display not extended (Win+P set to Duplicate or one screen?); mirroring until it is");
+        showNotice("TouchPad is mirroring this screen",
+                   "To use it as a second screen instead, press Win+P and choose Extend. "
+                   "Click for display settings.",
+                   "ms-settings:display");
+    } else if (!off && was) {
+        logMsg("virtual display extended again; second screen available");
+    }
+    refreshStatus();
+}
+
+/// From the display watcher, once a layout change has settled.
+static void onLayoutChanged() {
+    g_layoutEpoch++;
+    logMsg("display layout changed");
+    checkSecondScreen();
+    std::lock_guard<std::mutex> l(g_sessionLock);
+    if (g_activeMailbox) g_activeMailbox->wake();  // let the session re-check its target now
 }
 
 // ---------------------------------------------------------------- sockets
@@ -168,12 +239,13 @@ static bool peerGone(SOCKET s) {
 struct SessionResult {
     int framesSent = 0;
     bool captureEnded = false;
+    bool retarget = false;  // ended so the receiver redials onto a different screen
 };
 
 class ClientSession {
 public:
-    ClientSession(SOCKET fd, CaptureEngine& cap, JpegEncoder& enc, Injector& inj)
-        : fd_(fd), cap_(cap), enc_(enc), inj_(inj) {}
+    ClientSession(SOCKET fd, CaptureEngine& cap, JpegEncoder& enc, Injector& inj, Target target)
+        : fd_(fd), cap_(cap), enc_(enc), inj_(inj), target_(target) {}
 
     SessionResult run();
 
@@ -200,6 +272,7 @@ private:
     CaptureEngine& cap_;
     JpegEncoder& enc_;
     Injector& inj_;
+    const Target target_;
     std::mutex sendLock_;
     std::atomic<bool> dead_{false};  // either side has given up; aborts sends and reads
     // Reader thread only (readLoop and the giveUp check it passes down).
@@ -462,6 +535,7 @@ SessionResult ClientSession::run() {
     auto sendFailed = [&](const char* what) {
         if (!dead_ && t_sockErr) logMsg("client: %s failed (Winsock error %d)", what, t_sockErr);
     };
+    unsigned layoutSeen = g_layoutEpoch;
     for (;;) {
         Frame f;
         Take t = cap_.mailbox.take(3000, f);
@@ -471,6 +545,20 @@ SessionResult ClientSession::run() {
             break;
         }
         if (dead_) break;
+        // The layout changed (Win+P, Display settings): if this session is
+        // now streaming the wrong screen, end it. The receiver redials in a
+        // few seconds and the next session picks the right one. A session
+        // whose screen is still the right one carries on untouched.
+        if (unsigned e = g_layoutEpoch; e != layoutSeen) {
+            layoutSeen = e;
+            Target want = wantedTarget();
+            if (want != target_) {
+                logMsg("display layout changed: switching from %s to %s; the TouchPad will reconnect",
+                       targetName(target_), targetName(want));
+                res.retarget = true;
+                break;
+            }
+        }
         if (t == Take::Timeout) {
             // Static screen: the keepalive doubles as dead-client detection.
             if (!sendFramed('P')) {
@@ -571,7 +659,9 @@ void runServer(const ServerOptions& opts) {
     logMsg("listening on :%u (%d fps cap, quality %.2f%s)", opts.port, opts.fps, opts.quality,
            opts.dryRun ? ", DRY-RUN injection" : "");
     installWakeObserver();
-    setStatus("Waiting for TouchPad…");
+    g_opts = &opts;
+    checkSecondScreen();
+    startDisplayWatcher(onLayoutChanged);
 
     // Backoff for accept-and-drop churn: when capture can't start (the
     // display vanished, say), clients would otherwise be accepted and
@@ -608,25 +698,29 @@ void runServer(const ServerOptions& opts) {
         // decided per session so a VDD monitor added or removed since the
         // last one is noticed. Its \\.\DISPLAYn changes on every driver
         // reload, so it is looked up by monitor name each time capture asks.
+        checkSecondScreen();  // the watcher may have missed a change made while we were busy
         std::function<std::wstring()> resolve;
-        const char* what = "mirroring";
-        if (!opts.mirror && findVirtualDisplay()) {
-            what = "second screen";
+        const Target target = wantedTarget();
+        const char* what = targetName(target);
+        if (target == Target::SecondScreen) {
             resolve = [] {
                 ensureVirtualDisplayMode(kCanvasW, kCanvasH);
                 auto d = findVirtualDisplay();
                 return d ? d->gdiName : std::wstring();
             };
         } else {
+            // Mirroring sticks to the display it started on, by name: during
+            // a rearrange the list's order shifts, and looking it up by index
+            // again made one session hop DISPLAY1 → DISPLAY14 → DISPLAY1
+            // (2026-12-01).
+            auto ds = listDisplays();
             const int idx = opts.displayIndex;
-            resolve = [idx] {
-                auto ds = listDisplays();
-                if (idx < 0 || size_t(idx) >= ds.size()) {
-                    logMsg("display index %d out of range (%zu available)", idx, ds.size());
-                    return std::wstring();
-                }
-                return ds[size_t(idx)].gdiName;
-            };
+            std::wstring name;
+            if (idx >= 0 && size_t(idx) < ds.size())
+                name = ds[size_t(idx)].gdiName;
+            else
+                logMsg("display index %d out of range (%zu available)", idx, ds.size());
+            resolve = [name] { return name; };
         }
         {
             CaptureEngine capture(opts.fps, resolve, /*cursorInFrames=*/true);
@@ -638,9 +732,20 @@ void runServer(const ServerOptions& opts) {
                 RECT fit = fitRect(r.right - r.left, r.bottom - r.top);
                 logMsg("%s: capturing %ldx%ld at (%ld,%ld) -> %ldx%ld", what, r.right - r.left, r.bottom - r.top,
                        r.left, r.top, fit.right - fit.left, fit.bottom - fit.top);
-                setStatus(std::string("Streaming to ") + ip + " (" + what + ")");
+                {
+                    std::lock_guard<std::mutex> l(g_sessionLock);
+                    g_activeMailbox = &capture.mailbox;
+                    g_streamingTo = ip;
+                    g_streamingTarget = target;
+                }
+                refreshStatus();
                 Injector injector([&capture] { return capture.desktopRect(); }, opts.dryRun);
-                SessionResult res = ClientSession(cfd, capture, encoder, injector).run();
+                SessionResult res = ClientSession(cfd, capture, encoder, injector, target).run();
+                {
+                    std::lock_guard<std::mutex> l(g_sessionLock);
+                    g_activeMailbox = nullptr;
+                    g_streamingTo.clear();
+                }
                 capture.stop();
                 // Back off only for a capture that will not produce anything.
                 // A session that ends because the *client* went away must not
@@ -664,6 +769,6 @@ void runServer(const ServerOptions& opts) {
             if (WaitForSingleObject(g_wakeEvent, DWORD(wait) * 1000) == WAIT_OBJECT_0)
                 logMsg("woke from sleep; resuming accept loop immediately");
         }
-        setStatus("Waiting for TouchPad…");
+        refreshStatus();
     }
 }

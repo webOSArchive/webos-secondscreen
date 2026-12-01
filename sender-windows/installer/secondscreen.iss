@@ -8,7 +8,8 @@
 ;     unless the user already has it, in which case it is theirs and left alone
 ;   - opens TCP 5959 in Windows Firewall for the sender
 ; Uninstall reverses each step, and removes the driver only if this
-; installer put it there.
+; installer put it there. It keeps %ProgramData%\webOSSecondScreen\install.log
+; (a few KB), so a driver removal that went wrong can still be diagnosed.
 ;
 ; Build: ..\build.ps1 -Installer  (or ISCC /DSenderExe=<path to exe> secondscreen.iss)
 
@@ -73,9 +74,6 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#ExeName}"""; Flags: uninsdeletevalue; Tasks: startup
 
-[UninstallDelete]
-; The installer steps' log (--install-driver etc.), written by the uninstall too.
-Type: filesandordirs; Name: "{commonappdata}\webOSSecondScreen"
 
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "Start {#AppName} now"; Flags: postinstall nowait skipifsilent runasoriginaluser
