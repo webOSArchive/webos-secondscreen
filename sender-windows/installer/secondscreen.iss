@@ -13,7 +13,13 @@
 ; Build: ..\build.ps1 -Installer  (or ISCC /DSenderExe=<path to exe> secondscreen.iss)
 
 #define AppName "webOS Second Screen"
-#define AppVersion "0.5.0"
+; The version comes from ..\VERSION (build.ps1 passes it as /DAppVersion;
+; a bare ISCC run reads the file itself).
+#ifndef AppVersion
+  #define VerFile FileOpen(AddBackslash(SourcePath) + "..\VERSION")
+  #define AppVersion Trim(FileRead(VerFile))
+  #expr FileClose(VerFile)
+#endif
 #define ExeName "secondscreen-sender.exe"
 #ifndef SenderExe
   #define SenderExe "..\build\secondscreen-sender.exe"
@@ -67,6 +73,10 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#ExeName}"""; Flags: uninsdeletevalue; Tasks: startup
 
+[UninstallDelete]
+; The installer steps' log (--install-driver etc.), written by the uninstall too.
+Type: filesandordirs; Name: "{commonappdata}\webOSSecondScreen"
+
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "Start {#AppName} now"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
@@ -112,6 +122,17 @@ begin
       'program="' + ExpandConstant('{app}\{#ExeName}') + '"', Code);
 end;
 
+procedure DriverFailed(const What: String);
+begin
+  Log('virtual display driver install ' + What);
+  // The elevated steps log machine-wide (they may run as a different
+  // account from the user's), so this path is the same for everyone.
+  MsgBox('The virtual display driver could not be installed, so webOS Second Screen will mirror ' +
+    'your main display instead of adding a second one.' + #13#10#13#10 +
+    'Details are in ' + ExpandConstant('{commonappdata}\webOSSecondScreen\install.log') + '.',
+    mbError, MB_OK);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopSender;  // an upgrade replaces the running exe
@@ -135,11 +156,11 @@ begin
     else if Code <> DriverAlreadyPresent then
       // Already present: the user's own, or ours from an earlier install
       // (the flag from then stays as it was).
-      MsgBox('The virtual display driver could not be installed, so webOS Second Screen will mirror ' +
-        'your main display instead of adding a second one.' + #13#10#13#10 +
-        'Details are in %LOCALAPPDATA%\webOSSecondScreen\sender.log.', mbError, MB_OK);
+      DriverFailed('failed (exit code ' + IntToStr(Code) + ')');
     if Code = DriverInstalledReboot then RebootNeeded := True;
-  end;
+  end
+  else
+    DriverFailed('could not be started (' + SysErrorMessage(Code) + ')');
 
   SetFirewall(True);
 end;

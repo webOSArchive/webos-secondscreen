@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(secondscreen_sender VERSION 0.5.0 LANGUAGES CXX RC)
+# The one version number: VERSION feeds the exe's version resource, the
+# update check and (via build.ps1 / the .iss) the installer. Mac and Windows
+# share one GitHub release stream, so keep it equal to the Mac sender's
+# appVersion (sender/Sources/secondscreen-sender/UpdateCheck.swift).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" APP_VERSION_STR LIMIT_COUNT 1)
+project(secondscreen_sender VERSION ${APP_VERSION_STR} LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +22,7 @@ add_executable(secondscreen-sender
     src/netinfo.cpp
     src/server.cpp
     src/tray.cpp
+    src/update.cpp
     src/vdd.cpp
     res/app.rc
 )
@@ -30,4 +36,4 @@ target_compile_options(secondscreen-sender PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4
 # the entry point; main.cpp attaches to a parent terminal for CLI output.
 target_link_options(secondscreen-sender PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup)
 target_link_libraries(secondscreen-sender PRIVATE
-    ws2_32 iphlpapi d3d11 dxgi windowscodecs ole32 powrprof winmm user32 gdi32 shell32 setupapi newdev)
+    ws2_32 iphlpapi d3d11 dxgi windowscodecs ole32 powrprof winmm user32 gdi32 shell32 setupapi newdev winhttp)

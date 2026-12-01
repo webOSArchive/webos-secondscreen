@@ -71,7 +71,12 @@ CMake and Ninja that ship with it are used. Nothing else.
 
 `secondscreen-sender --help` lists the command-line options; `--mirror`,
 `--display N`, `--dry-run` and `--list-displays` are the useful ones for
-testing. The log is `%LOCALAPPDATA%\webOSSecondScreen\sender.log`.
+testing. The app logs to `%LOCALAPPDATA%\webOSSecondScreen\sender.log`; the
+installer's own steps (driver, display settings) log to
+`%ProgramData%\webOSSecondScreen\install.log`. The version number lives in
+[`VERSION`](VERSION) and must match the Mac sender's, as both share one
+release stream; the app checks GitHub for a newer release at startup and
+says so in its notification-area icon.
 
 ## How it works
 

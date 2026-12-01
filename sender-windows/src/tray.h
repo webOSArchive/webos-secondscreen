@@ -8,6 +8,11 @@
 /// runTray() has created the icon (and in --no-tray runs).
 void setStatus(const std::string& utf8);
 
+/// A newer release exists: show a one-time balloon and an "Update
+/// available" menu item opening `pageUrl`. Any thread; held until the icon
+/// exists if called before.
+void setUpdateAvailable(const std::string& tag, const std::string& pageUrl);
+
 /// Creates the icon and runs the message loop on the calling thread until
 /// the user picks Quit. logPath: opened by the menu's "Open log".
 void runTray(const std::wstring& logPath);

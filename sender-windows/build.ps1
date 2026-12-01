@@ -36,7 +36,8 @@ if ($Installer) {
               "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
     $out = Join-Path $BuildDir 'installer'
-    & $iscc /Q "/DSenderExe=$exe" "/O$out" (Join-Path $src 'installer\secondscreen.iss') 2>&1 | ForEach-Object { "$_" }
+    $version = (Get-Content (Join-Path $src 'VERSION') -TotalCount 1).Trim()
+    & $iscc /Q "/DSenderExe=$exe" "/DAppVersion=$version" "/O$out" (Join-Path $src 'installer\secondscreen.iss') 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE) { throw "installer build failed ($LASTEXITCODE)" }
     Get-ChildItem $out -Filter *.exe | ForEach-Object { Write-Host "built $($_.FullName)" }
 }

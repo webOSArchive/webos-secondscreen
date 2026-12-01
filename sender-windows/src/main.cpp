@@ -22,6 +22,7 @@
 #include "netinfo.h"
 #include "server.h"
 #include "tray.h"
+#include "update.h"
 #include "vdd.h"
 
 #include <algorithm>
@@ -30,7 +31,20 @@
 #include <string>
 #include <thread>
 
+/// A windows-subsystem process has no console. For the one-shot command-line
+/// modes (and --no-tray), when a terminal started us and stdout isn't
+/// already redirected, borrow the terminal's. Not for the tray app: its log
+/// lines would land in whatever terminal happened to launch it.
+static void attachParentConsole() {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE && GetFileType(out) != FILE_TYPE_UNKNOWN) return;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    FILE* f = nullptr;
+    freopen_s(&f, "CONOUT$", "w", stdout);
+    freopen_s(&f, "CONOUT$", "w", stderr);
+}
 static void usage() {
+    attachParentConsole();
     printf(
         "usage: secondscreen-sender [options]\n"
         "Streams a second screen (the Virtual Display Driver monitor, kept at 1024x768) to a\n"
@@ -48,37 +62,28 @@ static void usage() {
         "  --uninstall-driver     remove it and its driver package\n"
         "  --driver-status        list Virtual Display Driver devices (read-only)\n"
         "  --configure-vdd [XML]  add 1024x768 to the driver's settings (default its own file)\n"
+        "  (these log to %%ProgramData%%\\webOSSecondScreen\\install.log)\n"
         "developer:\n"
-        "  --cursor-sheet F  render the standard pointers as the receiver would, to PNG F\n");
+        "  --cursor-sheet F  render the standard pointers as the receiver would, to PNG F\n"
+        "  --check-update-as V  run normally, but check for updates as if this were version V\n");
     exit(2);
 }
 
-static std::wstring logPath() {
+static std::wstring logPath(REFKNOWNFOLDERID where = FOLDERID_LocalAppData, const wchar_t* name = L"sender.log") {
     PWSTR base = nullptr;
     std::wstring dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) {
+    if (SUCCEEDED(SHGetKnownFolderPath(where, 0, nullptr, &base))) {
         dir = std::wstring(base) + L"\\webOSSecondScreen";
         CoTaskMemFree(base);
     } else {
         dir = L".";
     }
     CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\sender.log";
+    return dir + L"\\" + name;
 }
 
-/// A windows-subsystem process has no console. When a terminal started us
-/// and stdout isn't already redirected, borrow the terminal's.
-static void attachParentConsole() {
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (out && out != INVALID_HANDLE_VALUE && GetFileType(out) != FILE_TYPE_UNKNOWN) return;
-    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
-    FILE* f = nullptr;
-    freopen_s(&f, "CONOUT$", "w", stdout);
-    freopen_s(&f, "CONOUT$", "w", stderr);
-}
 
 int wmain(int argc, wchar_t** argv) {
-    attachParentConsole();
     // Physical pixels everywhere — capture rects, cursor positions and
     // SendInput must agree on a display scaled to 125 % or 150 %, and
     // DuplicateOutput1 requires it.
@@ -86,7 +91,7 @@ int wmain(int argc, wchar_t** argv) {
 
     ServerOptions o;
     bool list = false, tray = true;
-    std::wstring sheet, installInf;
+    std::wstring sheet, installInf, updateAs;
     enum { kRun, kInstall, kUninstall, kStatus, kConfigure } mode = kRun;
     std::wstring vddXml = kVddSettingsPath;
     for (int i = 1; i < argc; i++) {
@@ -107,6 +112,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--no-tray") tray = false;
         else if (a == L"--list-displays") list = true;
         else if (a == L"--cursor-sheet") sheet = value();
+        else if (a == L"--check-update-as") updateAs = value();
         else if (a == L"--install-driver") { mode = kInstall; installInf = value(); }
         else if (a == L"--uninstall-driver") mode = kUninstall;
         else if (a == L"--driver-status") mode = kStatus;
@@ -117,10 +123,13 @@ int wmain(int argc, wchar_t** argv) {
         else usage();
     }
 
+    if (mode != kRun || list || !sheet.empty() || !tray) attachParentConsole();
+
     if (mode != kRun) {
-        // Installer steps: logged to the same file as everything else, so a
-        // failed install can be diagnosed afterwards.
-        logInit(logPath());
+        // Installer steps run elevated, possibly as a different (admin)
+        // account than the user's, so not to the user's own log: to one
+        // machine-wide file the installer's error box can name.
+        logInit(logPath(FOLDERID_ProgramData, L"install.log"));
         switch (mode) {
         case kInstall: return installVddDriver(installInf);
         case kUninstall: return uninstallVddDriver();
@@ -134,6 +143,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         }
     }
+
 
     if (!sheet.empty()) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -217,6 +227,7 @@ int wmain(int argc, wchar_t** argv) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         runServer(o);
     });
+    checkForUpdateAsync(updateAs.empty() ? std::string(APP_VERSION) : toUtf8(updateAs));
     if (!tray) {
         server.join();  // never returns
         return 0;
