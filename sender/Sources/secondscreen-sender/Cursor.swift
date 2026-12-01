@@ -64,15 +64,21 @@ final class CursorRelay {
         var next = Date()
 
         while !isStopped {
+            let pos = position()
             // Image first, so a shape change lands before the move that
-            // carries the pointer onto whatever changed it.
-            if tick % Self.imageEvery == 0, let img = Self.currentImage(), img != lastImage {
+            // carries the pointer onto whatever changed it. Only while the
+            // pointer is on our display: elsewhere the receiver isn't drawing
+            // it, and the shape churns (I-beams, spinners) for nothing.
+            // Entering the display checks straight away rather than on the
+            // next 10 Hz tick.
+            let entering = pos.2 == 1 && lastPos?.2 != 1
+            if pos.2 == 1, entering || tick % Self.imageEvery == 0,
+               let img = Self.currentImage(), img != lastImage {
                 if !send(UInt8(ascii: "I"), img) { break }
                 lastImage = img
                 sentI += 1
             }
 
-            let pos = position()
             if lastPos == nil || pos != lastPos! {
                 var p = Data(count: 5)
                 p[0] = UInt8(pos.0 >> 8 & 0xff); p[1] = UInt8(pos.0 & 0xff)

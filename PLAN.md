@@ -138,7 +138,26 @@ new bug reports or backlog demand.
   App Nap opt-out as insurance). The keepalive can't be starved by a slow
   `send()`: `P` and `J` share one ordered stream.
 
+- **2026-12-01 — protocol v3, the receiver draws the cursor:** the video
+  ran at 3–7 fps over WiFi (~100 KB frames at ~9 Mbps; the TouchPad itself
+  could draw ~16 fps), and a pointer baked into it jumped around under a
+  human hand. The receiver now draws the pointer from 10-byte `M`
+  positions (60 Hz) and an `I` image, and the sender stops baking it in
+  (`F` bit 0). That left a stutter every few seconds: positions queued
+  behind whole frames on the one TCP stream, up to 330 ms. Frames now go
+  in 16 KB `j` pieces with positions slotted between them (`F` bit 1,
+  32 KB send buffer), and the receiver decodes on a worker thread so a
+  50 ms decode no longer freezes the cursor. Worst position wait is now
+  50–120 ms, with a rare ~1 s spike that looks like the WiFi link itself.
+  User: "very smooth". Built by two agents in turns (Mac: sender, Linux
+  VM: receiver). The USB mouse-relay idea was parked: the position is
+  tiny, so WiFi carries it fine once it isn't stuck behind frames.
+
 ## Future ideas / backlog
+
+- **Release v3** (both sides, versions in sync). Before that: Step 2,
+  dirty-rect JPEG tiles, would cut frame bytes and with them the rest of
+  the pointer wait, if it's still wanted.
 
 - **Verify 0.3.2's recovery paths on hardware.** The 15 s frame hold,
   the 30 s discovery grace and the address preference only act on an

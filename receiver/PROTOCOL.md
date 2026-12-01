@@ -1,4 +1,4 @@
-# Second Screen wire protocol (v2)
+# Second Screen wire protocol (v3)
 
 Single TCP connection. The **device connects to the server** (device-pull:
 no firewall rule needed on webOS — RELATED,ESTABLISHED is allowed).
@@ -17,7 +17,10 @@ offset  size  field
 
 | type | payload | meaning |
 |------|---------|---------|
-| `J`  | complete baseline JPEG | one video frame (≤ 1024×768) |
+| `J`  | complete baseline JPEG, or the last piece of one | one video frame (≤ 1024×768). After `j` pieces, the payload completes the frame they started |
+| `j`  | a piece of a JPEG | v3, only to a client that set `F` bit 1: append to the pending frame; a `J` completes it |
+| `M`  | u16be x, u16be y, u8 flags (bit 0 = visible) | v3, only to a client that set `F` bit 0: pointer position in 1024×768 frame coordinates |
+| `I`  | u16be w, u16be h, u16be hot_x, u16be hot_y, then w·h·4 bytes RGBA | v3, only to a client that set `F` bit 0: the cursor image (straight alpha, top row first, w and h ≤ 64) |
 | `A`  | reserved | audio chunk (Phase 2) |
 | `P`  | empty | ping / keepalive (client ignores) |
 | `Y`  | `"SSND"`, u8 protocol_version, u8 name_len, name bytes (UTF-8, ≤ 63) | answer to a `Q` probe: yes, I'm a sender, and this is my name |
@@ -87,6 +90,7 @@ dead-link timeout on each.
 |------|---------|---------|
 | `H`  | u16be width, u16be height, u8 protocol_version (=2) | hello, sent on connect |
 | `P`  | empty | v2: heartbeat, sent only to a server whose `V` asked for one |
+| `F`  | u32be feature bits: bit 0 = CURSOR, bit 1 = FRAGMENTS | v3: sent right after `H`. What this client can do; see Features |
 | `Q`  | `"SSCR"`, u8 protocol_version | discovery probe: are you a second-screen sender? |
 | `T`  | u8 finger (0–4), u8 action (0=down, 1=move, 2=up), u16be x, u16be y | touch event in screen coords |
 | `K`  | u16be SDL keysym, u8 down | key event (virtual keyboard, Phase 2) |
@@ -94,6 +98,41 @@ dead-link timeout on each.
 Note: webOS SDL emits a `move` for a finger immediately *before* its
 `down` (cursor positioning). Injectors should treat `move` as pointer
 positioning only and press/release strictly on `down`/`up`.
+
+## Features (v3)
+
+The client sends `F` right after `H`, listing what it can do. A server
+that predates `F` logs it once as unknown and carries on, and a server
+never uses a feature the client didn't ask for, so every mix of versions
+keeps working. As with `V`/`P`, the version byte decides nothing: `F` is
+the signal.
+
+**CURSOR (bit 0): the client draws the pointer.** The server stops
+baking the pointer into frames (and sends one fresh frame without it, so
+a static screen loses the baked copy), then sends `M` whenever the
+pointer moves, at up to 60 Hz, and `I` whenever its shape changes while
+it is on the streamed display. Off that display it sends one `M` with
+visible clear. The client draws the image over the last frame with the
+hotspot at the position, and moves it to a touch point straight away.
+Until the first `I` it uses a built-in arrow, and it draws nothing
+before the first `M`.
+
+Why: pointer motion used to cost a whole video frame (~100 KB), so the
+pointer moved at the video's 3–7 fps over WiFi. An `M` is 10 bytes, and
+moving the pointer over a static screen now sends no video at all.
+
+**FRAGMENTS (bit 1): the client reassembles frames.** Frames larger than
+16 KB go out as `j` pieces followed by a final `J`, and other messages
+(`M`, `P`, `I`) may come between the pieces. The client appends each
+`j` to a pending buffer. On `J` it appends the payload if anything is
+pending, takes the whole buffer as the frame and clears it. Otherwise
+the payload alone is the frame. Pending data is discarded on
+disconnect, and latest-frame-wins applies only to completed frames.
+
+Why: one TCP stream is first-in, first-out, so an `M` behind a whole
+frame waited for all of it (up to 330 ms measured). In pieces, with a
+32 KB server send buffer and positions parked latest-wins until the
+next gap, the worst wait measured 50–120 ms.
 
 ## Discovery
 
