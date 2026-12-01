@@ -153,7 +153,29 @@ new bug reports or backlog demand.
   VM: receiver). The USB mouse-relay idea was parked: the position is
   tiny, so WiFi carries it fine once it isn't stuck behind frames.
 
+- **2026-12-01 — Windows sender (`sender-windows/`):** a C++/Win32 port
+  of the Mac sender speaking the same protocol v3, so the TouchPad app is
+  unchanged. Desktop Duplication capture, WIC JPEG, `SendInput`, the
+  cursor relay from `GetCursorInfo` on its own 60 Hz clock, and frame
+  pieces. The second screen is a [Virtual Display
+  Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+  monitor (MIT, signed by SignPath Foundation), found by its EDID name
+  "VDD by MTT" (its `\\.\DISPLAYn` name changes on every driver
+  reload), kept at 1024×768 unelevated, and re-found inside a session
+  after a reload. One unsigned Inno Setup installer with one admin
+  prompt installs the driver through our own SetupAPI code (no devcon,
+  no TrustedPublisher change) and the firewall rule. It removes the
+  driver on uninstall only if it installed it. Built by a Mac agent and
+  a Windows-VM agent in turns. On the real TouchPad: up to 14 fps at the
+  WiFi ceiling; worst pointer waits about twice the Mac's under heavy
+  video (100–220 ms sender-side, 140–330 ms arriving, rare ~700 ms
+  spikes).
+
 ## Future ideas / backlog
+
+- **Windows: hold the frame rate down while the pointer moves**, if the
+  user finds the Windows pointer less smooth than the Mac's. The link sits
+  at its ~7.5 Mbps ceiling under heavy video, and that is what delays `M`.
 
 - **Mac sender: wake the frame loop when the client goes.** On a static
   screen `ClientSession.run()` sits out the rest of its 3 s mailbox wait

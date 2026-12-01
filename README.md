@@ -1,9 +1,9 @@
 # webOS Second Screen
 
 Turn an HP TouchPad (webOS 3.0.5, released 2011) into a **wireless second
-monitor for your Mac** — Duet/Sidecar-style. The Mac creates a real
-virtual 1024×768 display, streams it to the TouchPad over WiFi at
-~20–25 fps, and taps on the TouchPad control the Mac's cursor.
+monitor for your Mac or Windows PC** — Duet/Sidecar-style. The computer
+creates a real virtual 1024×768 display, streams it to the TouchPad over
+WiFi, and taps on the TouchPad control the computer's cursor.
 
 ![app icon](meta/webOS-SecondScreen-256.png)
 
@@ -84,6 +84,18 @@ finds. To pin the receiver to one machine and turn the sweep off entirely, add
 
 - The receiver checks the App Catalog for updates at startup and offers to install a newer version via Preware.
 
+### 2b. Windows PC (instead of a Mac)
+
+- Download `webOS-SecondScreen-Setup-<version>.exe` from the latest
+  [Release](https://github.com/webOSArchive/webos-secondscreen/releases)
+  and run it: one administrator prompt installs the app, the virtual
+  display driver and the firewall rule. Windows 10 (1703+) or 11, 64-bit.
+- Windows warns that the installer isn't code-signed: click **More info →
+  Run anyway**. Full details, including the driver prompt, are in
+  [sender-windows/README.md](sender-windows/README.md).
+- Then open the TouchPad app: it finds the PC on its own. (USB
+  auto-configuration is Mac-only for now.)
+
 ### 3. Freedom
 
 - You can disconnect USB once the connection is established -- it works over WiFi. Re-connect if you reconfigure anything on either side, or on the network.
@@ -93,6 +105,7 @@ finds. To pin the receiver to one machine and turn the sweep off entirely, add
 | Directory | What it is |
 |-----------|------------|
 | `sender/` | Mac app (Swift, macOS 13+). Virtual display via `CGVirtualDisplay`, ScreenCaptureKit capture, MJPEG over TCP, CGEvent touch injection. |
+| `sender-windows/` | Windows app (C++, Win32, Windows 10 1703+). Virtual display via the bundled [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver), Desktop Duplication capture, WIC JPEG, `SendInput` touch injection, Inno Setup installer. |
 | `receiver/` | TouchPad PDK app (C, SDL 1.2 + OpenGL ES 1.1, NEON libjpeg-turbo). |
 | `receiver/PROTOCOL.md` | The tiny wire protocol between them. |
 | `server-test/` | Python reference server for receiver development. |
@@ -104,6 +117,9 @@ finds. To pin the receiver to one machine and turn the sweep off entirely, add
 - **Mac sender**: `cd sender && swift build -c release` — see
   [sender/README.md](sender/README.md) (flags, packaging, notarization,
   design notes).
+- **Windows sender**: `cd sender-windows; .\build.ps1 -Installer`
+  (Visual Studio 2022 + Inno Setup 6) — see
+  [sender-windows/README.md](sender-windows/README.md).
 - **TouchPad receiver**: cross-compiled with Linaro GCC 4.9.4 + PalmPDK —
   see [receiver/README.md](receiver/README.md) and
   [receiver/third_party/README.md](receiver/third_party/README.md) for
@@ -129,4 +145,6 @@ CGEvents. `PLAN.md` has the long version, including all measurements.
 - The `CGVirtualDisplay` interface shapes follow prior art in
   [FluffyDisplay](https://github.com/tml1024/FluffyDisplay) and
   [DeskPad](https://github.com/Stengo/DeskPad).
+- [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+  (MIT), bundled by the Windows installer for its second screen.
 - The webOS homebrew community, for keeping these lovely devices alive.
