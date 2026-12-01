@@ -3,7 +3,11 @@
  * Desktop Duplication → letterboxed 1024×768 JPEG → framed 'J' messages over
  * TCP :5959 with latest-frame-wins; receiver 'T' touch messages → SendInput.
  * Protocol: ../receiver/PROTOCOL.md. Behaviour follows the Mac sender
- * (../sender/Sources/secondscreen-sender), whose comments record why. */
+ * (../sender/Sources/secondscreen-sender), whose comments record why.
+ *
+ * A windows-subsystem app (no console window when started from the Start
+ * menu or at login) that lives in the notification area. Run from a
+ * terminal, it attaches to that terminal for its output. */
 #include <winsock2.h>
 #include <windows.h>
 #include <objbase.h>
@@ -13,27 +17,39 @@
 #include "canvas.h"
 #include "capture.h"
 #include "cursor.h"
+#include "driver.h"
 #include "log.h"
 #include "netinfo.h"
 #include "server.h"
+#include "tray.h"
 #include "vdd.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 static void usage() {
     printf(
         "usage: secondscreen-sender [options]\n"
-        "Streams a second screen (the Virtual Display Driver monitor, set to 1024x768) to a\n"
+        "Streams a second screen (the Virtual Display Driver monitor, kept at 1024x768) to a\n"
+        "webOS TouchPad running webOS Second Screen, or mirrors a display if there is none.\n"
         "  --port N          listen port (default 5959)\n"
         "  --fps N           capture frame-rate cap (default 25)\n"
         "  --quality Q       JPEG quality 0.0-1.0 (default 0.6)\n"
         "  --mirror          mirror the primary display even if a second screen exists\n"
+        "  --display N       mirror display index N (see --list-displays)\n"
         "  --dry-run         log touch/key injection instead of performing it\n"
+        "  --no-tray         no notification-area icon (run until killed)\n"
         "  --list-displays   list capturable displays and exit\n"
-        "  --cursor-sheet F  (developer) render the standard pointers as the receiver would, to PNG F\n");
+        "installer steps (run elevated by the installer; exit codes in driver.h):\n"
+        "  --install-driver INF   create the Virtual Display Driver device unless one exists\n"
+        "  --uninstall-driver     remove it and its driver package\n"
+        "  --driver-status        list Virtual Display Driver devices (read-only)\n"
+        "  --configure-vdd [XML]  add 1024x768 to the driver's settings (default its own file)\n"
+        "developer:\n"
+        "  --cursor-sheet F  render the standard pointers as the receiver would, to PNG F\n");
     exit(2);
 }
 
@@ -50,15 +66,29 @@ static std::wstring logPath() {
     return dir + L"\\sender.log";
 }
 
+/// A windows-subsystem process has no console. When a terminal started us
+/// and stdout isn't already redirected, borrow the terminal's.
+static void attachParentConsole() {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE && GetFileType(out) != FILE_TYPE_UNKNOWN) return;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    FILE* f = nullptr;
+    freopen_s(&f, "CONOUT$", "w", stdout);
+    freopen_s(&f, "CONOUT$", "w", stderr);
+}
+
 int wmain(int argc, wchar_t** argv) {
+    attachParentConsole();
     // Physical pixels everywhere — capture rects, cursor positions and
     // SendInput must agree on a display scaled to 125 % or 150 %, and
     // DuplicateOutput1 requires it.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     ServerOptions o;
-    bool list = false;
-    std::wstring sheet;
+    bool list = false, tray = true;
+    std::wstring sheet, installInf;
+    enum { kRun, kInstall, kUninstall, kStatus, kConfigure } mode = kRun;
+    std::wstring vddXml = kVddSettingsPath;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         auto value = [&]() -> std::wstring {
@@ -74,9 +104,35 @@ int wmain(int argc, wchar_t** argv) {
             o.displayIndex = _wtoi(value().c_str());
         }
         else if (a == L"--dry-run") o.dryRun = true;
+        else if (a == L"--no-tray") tray = false;
         else if (a == L"--list-displays") list = true;
         else if (a == L"--cursor-sheet") sheet = value();
+        else if (a == L"--install-driver") { mode = kInstall; installInf = value(); }
+        else if (a == L"--uninstall-driver") mode = kUninstall;
+        else if (a == L"--driver-status") mode = kStatus;
+        else if (a == L"--configure-vdd") {
+            mode = kConfigure;
+            if (i + 1 < argc && argv[i + 1][0] != L'-') vddXml = argv[++i];
+        }
         else usage();
+    }
+
+    if (mode != kRun) {
+        // Installer steps: logged to the same file as everything else, so a
+        // failed install can be diagnosed afterwards.
+        logInit(logPath());
+        switch (mode) {
+        case kInstall: return installVddDriver(installInf);
+        case kUninstall: return uninstallVddDriver();
+        case kStatus: return printVddDriverStatus();
+        default: {
+            bool added = false;
+            bool ok = addModeToVddSettings(vddXml.c_str(), kCanvasW, kCanvasH, added);
+            logMsg("configure-vdd: %s %s", toUtf8(vddXml).c_str(),
+                   !ok ? "FAILED" : added ? "now lists 1024x768" : "already lists 1024x768");
+            return ok ? 0 : 1;
+        }
+        }
     }
 
     if (!sheet.empty()) {
@@ -98,18 +154,27 @@ int wmain(int argc, wchar_t** argv) {
         return ds.empty() ? 1 : 0;
     }
 
-    logInit(logPath());
+    // One sender per port: a second one would only fail to bind. Started
+    // again from the Start menu, it says so instead of vanishing.
+    std::wstring mutexName = L"Local\\webOSSecondScreenSender-" + std::to_wstring(o.port);
+    HANDLE single = CreateMutexW(nullptr, TRUE, mutexName.c_str());
+    if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (tray)
+            MessageBoxW(nullptr, L"webOS Second Screen is already running. Look for its icon in the notification area.",
+                        L"webOS Second Screen", MB_OK | MB_ICONINFORMATION);
+        else
+            printf("already running on port %u\n", o.port);
+        return 0;
+    }
+
+    const std::wstring log = logPath();
+    logInit(log);
     logMsg("=== webOS Second Screen (Windows) starting ===");
     logMsg("sender %s", APP_VERSION);
 
-    // 1 ms timer resolution: the frame-rate cap and (later) the 60 Hz
-    // pointer relay sleep in short steps that the default 15.6 ms tick
-    // would stretch.
+    // 1 ms timer resolution: the frame-rate cap and the 60 Hz pointer relay
+    // sleep in short steps that the default 15.6 ms tick would stretch.
     timeBeginPeriod(1);
-    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-        logMsg("fatal: COM init failed");
-        return 1;
-    }
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         logMsg("fatal: WSAStartup failed");
@@ -128,6 +193,7 @@ int wmain(int argc, wchar_t** argv) {
             for (auto& s : ips) all += (all.empty() ? "" : ", ") + s;
             printf("(all LAN addresses: %s)\n", all.c_str());
         }
+        logMsg("LAN address %s", ip.c_str());
     }
     if (o.mirror) {
         logMsg("mirroring display index %d", o.displayIndex);
@@ -144,5 +210,19 @@ int wmain(int argc, wchar_t** argv) {
     } else {
         logMsg("no Virtual Display Driver monitor; mirroring display index %d", o.displayIndex);
     }
-    runServer(o);
+
+    // The server owns its thread (WIC needs COM there); the main thread
+    // runs the tray's message loop.
+    std::thread server([o] {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        runServer(o);
+    });
+    if (!tray) {
+        server.join();  // never returns
+        return 0;
+    }
+    runTray(log);
+    logMsg("quit from the notification area");
+    // The server thread never ends on its own; leave without unwinding it.
+    ExitProcess(0);
 }

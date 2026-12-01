@@ -13,6 +13,7 @@
 #include "injector.h"
 #include "log.h"
 #include "netinfo.h"
+#include "tray.h"
 #include "vdd.h"
 
 #include <atomic>
@@ -570,6 +571,7 @@ void runServer(const ServerOptions& opts) {
     logMsg("listening on :%u (%d fps cap, quality %.2f%s)", opts.port, opts.fps, opts.quality,
            opts.dryRun ? ", DRY-RUN injection" : "");
     installWakeObserver();
+    setStatus("Waiting for TouchPad…");
 
     // Backoff for accept-and-drop churn: when capture can't start (the
     // display vanished, say), clients would otherwise be accepted and
@@ -636,6 +638,7 @@ void runServer(const ServerOptions& opts) {
                 RECT fit = fitRect(r.right - r.left, r.bottom - r.top);
                 logMsg("%s: capturing %ldx%ld at (%ld,%ld) -> %ldx%ld", what, r.right - r.left, r.bottom - r.top,
                        r.left, r.top, fit.right - fit.left, fit.bottom - fit.top);
+                setStatus(std::string("Streaming to ") + ip + " (" + what + ")");
                 Injector injector([&capture] { return capture.desktopRect(); }, opts.dryRun);
                 SessionResult res = ClientSession(cfd, capture, encoder, injector).run();
                 capture.stop();
@@ -656,9 +659,11 @@ void runServer(const ServerOptions& opts) {
             int i = std::min(consecutiveUnproductive, int(ARRAYSIZE(backoffS))) - 1;
             int wait = backoffS[i];
             logMsg("capture unavailable (%d in a row); waiting %ds before accepting", consecutiveUnproductive, wait);
+            setStatus("Capture unavailable — retrying in " + std::to_string(wait) + " s");
             ResetEvent(g_wakeEvent);  // drop a stale wake from before this wait
             if (WaitForSingleObject(g_wakeEvent, DWORD(wait) * 1000) == WAIT_OBJECT_0)
                 logMsg("woke from sleep; resuming accept loop immediately");
         }
+        setStatus("Waiting for TouchPad…");
     }
 }

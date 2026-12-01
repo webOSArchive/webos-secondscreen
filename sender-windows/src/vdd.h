@@ -19,3 +19,10 @@ std::optional<DisplayInfo> findVirtualDisplay();
 /// waits for the monitor to come back, and sets it then. Logs what it did.
 /// False if the monitor is missing or the mode couldn't be set.
 bool ensureVirtualDisplayMode(int w, int h);
+
+/// VDD's settings file (its default location).
+extern const wchar_t kVddSettingsPath[];
+
+/// Adds a w×h mode to a VDD settings file unless it is already listed
+/// (atomic replace). For the installer's --configure-vdd step.
+bool addModeToVddSettings(const wchar_t* path, int w, int h, bool& added);

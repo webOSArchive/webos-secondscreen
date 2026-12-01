@@ -12,7 +12,8 @@
 // VDD's defaults: it reads its modes from this file and takes commands on
 // this pipe (the protocol VDD Control uses: a UTF-16 command, no reply
 // needed).
-static const wchar_t kSettingsPath[] = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
+const wchar_t kVddSettingsPath[] = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
+static const wchar_t* const kSettingsPath = kVddSettingsPath;
 static const wchar_t kPipe[] = L"\\\\.\\pipe\\MTTVirtualDisplayPipe";
 
 std::optional<DisplayInfo> findVirtualDisplay() {
@@ -68,11 +69,11 @@ static int tagInt(const std::string& s, size_t from, size_t to, const char* tag)
 /// Adds a w×h <resolution> to the driver's settings file unless one is
 /// already there. A plain text edit rather than an XML rewrite, so the
 /// file keeps the user's layout and comments.
-static bool addModeToSettings(int w, int h, bool& added) {
+static bool addModeToSettings(const wchar_t* path, int w, int h, bool& added) {
     added = false;
     std::string xml;
-    if (!readFile(kSettingsPath, xml)) {
-        logMsg("virtual display: cannot read %s", toUtf8(kSettingsPath).c_str());
+    if (!readFile(path, xml)) {
+        logMsg("virtual display: cannot read %s", toUtf8(path).c_str());
         return false;
     }
     for (size_t p = xml.find("<resolution>"); p != std::string::npos; p = xml.find("<resolution>", p + 1)) {
@@ -91,16 +92,28 @@ static bool addModeToSettings(int w, int h, bool& added) {
              "            <refresh_rate>30</refresh_rate>\n        </resolution>",
              w, h);
     xml.insert(list + strlen("<resolutions>"), block);
+    // Write a temp file beside it and swap it in, so a crash mid-write
+    // can't leave the driver with a truncated config.
+    std::wstring tmp = std::wstring(path) + L".tmp";
     FILE* f = nullptr;
-    if (_wfopen_s(&f, kSettingsPath, L"wb") != 0 || !f) {
-        logMsg("virtual display: cannot write %s (the installer grants this)", toUtf8(kSettingsPath).c_str());
+    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) {
+        logMsg("virtual display: cannot write beside %s (the installer grants this)", toUtf8(path).c_str());
         return false;
     }
     bool ok = fwrite(xml.data(), 1, xml.size(), f) == xml.size();
+    ok = fflush(f) == 0 && ok;
     ok = fclose(f) == 0 && ok;
-    added = ok;
-    return ok;
+    if (ok) ok = MoveFileExW(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) {
+        logMsg("virtual display: could not update %s (%lu)", toUtf8(path).c_str(), GetLastError());
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    added = true;
+    return true;
 }
+
+bool addModeToVddSettings(const wchar_t* path, int w, int h, bool& added) { return addModeToSettings(path, w, h, added); }
 
 static bool reloadDriver() {
     if (!WaitNamedPipeW(kPipe, 2000)) {
@@ -126,7 +139,7 @@ bool ensureVirtualDisplayMode(int w, int h) {
 
     if (!hasMode(d->gdiName, w, h)) {
         bool added = false;
-        if (!addModeToSettings(w, h, added)) return false;
+        if (!addModeToSettings(kSettingsPath, w, h, added)) return false;
         logMsg("virtual display: %dx%d %s; reloading the driver", w, h,
                added ? "added to its settings" : "is in its settings but not offered");
         if (!reloadDriver()) return false;

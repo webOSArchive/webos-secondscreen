@@ -4,7 +4,8 @@
 #   .\build.ps1 -BuildDir C:\tmp\ssb  # build somewhere else (e.g. off a network share)
 param(
     [string]$BuildDir = (Join-Path $PSScriptRoot 'build'),
-    [ValidateSet('Release', 'Debug', 'RelWithDebInfo')][string]$Config = 'Release'
+    [ValidateSet('Release', 'Debug', 'RelWithDebInfo')][string]$Config = 'Release',
+    [switch]$Installer  # also build the Inno Setup installer
 )
 $ErrorActionPreference = 'Stop'
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -26,4 +27,16 @@ try {
     Pop-Location
 }
 if ($rc) { throw "build failed ($rc)" }
-Write-Host "built $(Join-Path $BuildDir 'secondscreen-sender.exe')"
+$exe = Join-Path $BuildDir 'secondscreen-sender.exe'
+Write-Host "built $exe"
+
+if ($Installer) {
+    $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
+    $out = Join-Path $BuildDir 'installer'
+    & $iscc /Q "/DSenderExe=$exe" "/O$out" (Join-Path $src 'installer\secondscreen.iss') 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE) { throw "installer build failed ($LASTEXITCODE)" }
+    Get-ChildItem $out -Filter *.exe | ForEach-Object { Write-Host "built $($_.FullName)" }
+}
