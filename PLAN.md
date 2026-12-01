@@ -42,15 +42,15 @@ TouchPad client, with touch (and keyboard) sent back.
   inbound traffic — 0.3.1's was, and stalled whenever that traffic did
   (round four, 0.3.2).
 
-## Current status (2026-09-10)
+## Current status (2026-12-01)
 
-**0.3.1** is the released pair — sender on GitHub Releases, receiver on
-the App Catalog. **0.3.2 is built but not released**: receiver installed
-on the dev TouchPad, sender built on the Mac, and the pair has run about
-two hours with no unplanned drop. It fixes 0.3.1's classroom drop-outs
-(history below). Three recovery paths it adds only act on an unplanned
-reconnect and have not yet been exercised on hardware — see the top of
-the backlog. Core product is feature-complete and stable for daily use:
+**0.5.0** is released: the sender on GitHub Releases (notarized), and the
+receiver IPK attached to the same release, waiting for the App Catalog
+submission. It adds protocol v3, with the cursor drawn on the receiver
+(history below), and it carries 0.3.2's connectivity fixes, which ran
+cleanly for two hours before release. 0.3.2's recovery paths are still
+only partly exercised on hardware (backlog). Core product is
+feature-complete and stable for daily use:
 
 - Extended virtual desktop (not mirroring), ~20–27 fps MJPEG depending on
   content, touch → mouse.
@@ -155,9 +155,10 @@ new bug reports or backlog demand.
 
 ## Future ideas / backlog
 
-- **Release v3** (both sides, versions in sync). Before that: Step 2,
-  dirty-rect JPEG tiles, would cut frame bytes and with them the rest of
-  the pointer wait, if it's still wanted.
+- **Dirty-rect JPEG tiles** (deferred by the user at 0.5.0: revisit only
+  if the pointer doesn't hold up in real use). Sending only changed
+  regions would cut frame bytes, and with them the remaining 50–120 ms
+  pointer wait, and would speed up hover feedback.
 
 - **Verify 0.3.2's recovery paths on hardware.** The 15 s frame hold,
   the 30 s discovery grace and the address preference only act on an
