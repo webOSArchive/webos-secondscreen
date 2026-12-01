@@ -284,10 +284,16 @@ private:
     std::atomic<bool> fragmentFrames_{false};
     static constexpr size_t kFragmentBytes = 16 * 1024;
 
-    // Latest-wins slot for `M`: a position that can't go out right now
-    // because a frame holds the socket waits here, and the frame sender
-    // flushes it between pieces. Only the newest position matters.
+    // Latest-wins slots for `I` and `M`: an image or position that can't go
+    // out right now because a frame holds the socket waits here, and the
+    // frame sender flushes it between pieces (image first). Only the newest
+    // of each matters: the receiver keeps one image and one position. The
+    // image has a slot too, not just a queue for the lock: waiting there
+    // behind a frame stalled the 60 Hz relay, so positions stopped being
+    // taken at all (measured on a real PC whose pointer changed shape
+    // often, 2026-12-01).
     std::mutex cursorSlotLock_;
+    std::optional<std::vector<uint8_t>> pendingI_;
     std::optional<std::vector<uint8_t>> pendingM_;
     std::optional<ULONGLONG> parkedAtUs_;  // when the oldest unsent position was parked
     double mWaitWorstMs_ = 0;              // since the last cursorWaitStats()
@@ -319,11 +325,14 @@ std::pair<double, int> ClientSession::cursorWaitStats() {
     return r;
 }
 
-/// Call with sendLock_ held. Sends the parked position, if any.
+/// Call with sendLock_ held. Sends the parked image and position, if any,
+/// in that order (a shape change lands before the move that carries the
+/// pointer onto whatever changed it).
 bool ClientSession::flushCursorLocked() {
-    std::optional<std::vector<uint8_t>> m;
+    std::optional<std::vector<uint8_t>> img, m;
     {
         std::lock_guard<std::mutex> l(cursorSlotLock_);
+        img.swap(pendingI_);
         m.swap(pendingM_);
         if (m && parkedAtUs_) {
             double ms = double(nowUs() - *parkedAtUs_) / 1000.0;
@@ -332,31 +341,35 @@ bool ClientSession::flushCursorLocked() {
         }
         parkedAtUs_.reset();
     }
+    if (img && !sendMsg(fd_, 'I', img->data(), img->size(), dead_)) return false;
     if (!m) return true;
     return sendMsg(fd_, 'M', m->data(), m->size(), dead_);
 }
 
-/// Relay tick: retry a position parked after the last frame piece had
-/// already flushed the slot, rather than waiting for the next move.
+/// Relay tick: retry an image or position parked after the last frame piece
+/// had already flushed the slots, rather than waiting for the next move.
 bool ClientSession::retryCursor() {
     {
         std::lock_guard<std::mutex> l(cursorSlotLock_);
-        if (!pendingM_) return true;
+        if (!pendingM_ && !pendingI_) return true;
     }
     std::unique_lock<std::mutex> s(sendLock_, std::try_to_lock);
     if (!s.owns_lock()) return true;
     return flushCursorLocked();
 }
 
-/// The cursor relay's way out. `M` never blocks behind a frame: it's
-/// parked, then sent by whoever holds the socket next. Anything else (the
-/// rare `I`) just queues for the lock.
+/// The cursor relay's way out. `I` and `M` never block behind a frame:
+/// they're parked, then sent by whoever holds the socket next.
 bool ClientSession::sendCursor(uint8_t type, const std::vector<uint8_t>& payload) {
-    if (type != 'M') return sendFramed(type, payload.data(), payload.size());
+    if (type != 'M' && type != 'I') return sendFramed(type, payload.data(), payload.size());
     {
         std::lock_guard<std::mutex> l(cursorSlotLock_);
-        pendingM_ = payload;
-        if (!parkedAtUs_) parkedAtUs_ = nowUs();
+        if (type == 'I') {
+            pendingI_ = payload;
+        } else {
+            pendingM_ = payload;
+            if (!parkedAtUs_) parkedAtUs_ = nowUs();
+        }
     }
     std::unique_lock<std::mutex> s(sendLock_, std::try_to_lock);
     if (!s.owns_lock()) return true;  // a frame will flush it
@@ -530,8 +543,9 @@ SessionResult ClientSession::run() {
     SessionResult res;
     double encodeMs = 0;
     size_t bytes = 0;
-    ULONGLONG t0 = GetTickCount64();
-    std::vector<uint8_t> jpeg;
+    int unchanged = 0;
+    ULONGLONG t0 = GetTickCount64(), lastTx = t0;
+    std::vector<uint8_t> jpeg, lastSent;
     auto sendFailed = [&](const char* what) {
         if (!dead_ && t_sockErr) logMsg("client: %s failed (Winsock error %d)", what, t_sockErr);
     };
@@ -565,23 +579,48 @@ SessionResult ClientSession::run() {
                 sendFailed("ping");
                 break;
             }
+            lastTx = GetTickCount64();
             continue;
         }
         ULONGLONG a = nowUs();
         if (!enc_.encode(f, cap_.cursorInFrames(), jpeg)) continue;
         encodeMs += double(nowUs() - a) / 1000.0;
+        // Windows presents an idle display about once a second (a virtual
+        // display at least, on the VM and on a real PC), and the pointer
+        // moving can present too; each came out as the same picture, a
+        // full JPEG at a time on a link the pointer shares. Same pixels give
+        // the same bytes, so an unchanged frame is skipped, which leaves
+        // only real changes on the wire, as on the Mac (ScreenCaptureKit
+        // reports changes only).
+        if (jpeg == lastSent) {
+            unchanged++;
+            // The idle keepalive below still has to go out every 3 s, as it
+            // would if these presents had never arrived.
+            if (GetTickCount64() - lastTx >= 3000) {
+                if (!sendFramed('P')) {
+                    sendFailed("ping");
+                    break;
+                }
+                lastTx = GetTickCount64();
+            }
+            continue;
+        }
         if (!sendFrame(jpeg)) {
             sendFailed("frame send");
             break;
         }
+        lastSent = jpeg;
+        lastTx = GetTickCount64();
         res.framesSent++;
         bytes += jpeg.size();
         if (res.framesSent % 100 == 0) {
             double dt = std::max(0.001, double(GetTickCount64() - t0) / 1000.0);
-            logMsg("%d frames: %.1f fps, encode %.1f ms/frame, %.1f Mbps (last %zu KB)", res.framesSent, 100 / dt,
-                   encodeMs / 100, double(bytes) * 8 / dt / 1e6, jpeg.size() / 1024);
+            logMsg("%d frames: %.1f fps, encode %.1f ms/frame, %.1f Mbps (last %zu KB); %d unchanged skipped",
+                   res.framesSent, 100 / dt, encodeMs / 100, double(bytes) * 8 / dt / 1e6, jpeg.size() / 1024,
+                   unchanged);
             encodeMs = 0;
             bytes = 0;
+            unchanged = 0;
             t0 = GetTickCount64();
         }
     }

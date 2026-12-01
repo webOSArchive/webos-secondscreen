@@ -170,12 +170,25 @@ new bug reports or backlog demand.
   WiFi ceiling; worst pointer waits about twice the Mac's under heavy
   video (100–220 ms sender-side, 140–330 ms arriving, rare ~700 ms
   spikes).
+  On a physical PC (Intel HD 4600), first test: the pointer froze for up
+  to 2 s. There were two causes. The VDD presents about once a second
+  even when idle, and each present was re-sent as an identical JPEG.
+  Cursor images also queued behind frames and stalled the 60 Hz relay.
+  Fixed by skipping byte-identical frames and giving `I` a latest-wins
+  slot like `M`. Idle sweep: 0 waits over 50 ms (user: "buttery smooth").
+  Under a repainting window: 12–15 fps, worst wait about 680 ms
+  ("acceptable and usable"). Shipped in the 0.5.0 release as a Windows
+  preview.
 
 ## Future ideas / backlog
 
 - **Windows: hold the frame rate down while the pointer moves**, if the
   user finds the Windows pointer less smooth than the Mac's. The link sits
   at its ~7.5 Mbps ceiling under heavy video, and that is what delays `M`.
+  A cheaper first try: shrink frame pieces and `SO_SNDBUF` (16/32 KB →
+  8/16 KB), which halves what can queue ahead of `M` at some cost in
+  throughput. Measure on the physical PC (worst waits about 680 ms under
+  a repainting window).
 
 - **Mac sender: wake the frame loop when the client goes.** On a static
   screen `ClientSession.run()` sits out the rest of its 3 s mailbox wait

@@ -282,7 +282,7 @@ void CursorRelay::loop() {
     HCURSOR lastCursor = nullptr;
     double lastScale = 0;
     std::vector<uint8_t> lastImage, img;
-    int sentM = 0, sentI = 0;
+    int sentM = 0, sentI = 0, imagesLogged = 0;
     double statsT0 = seconds();
     const double period = 1.0 / kPositionHz;
     double next = seconds();
@@ -318,6 +318,13 @@ void CursorRelay::loop() {
                 if (!send_('I', img)) break;
                 lastImage = img;
                 sentI++;
+                // Which shapes, for when images churn (17–29 per 10 s for a
+                // plain arrow on one real PC). Capped so a busy session
+                // can't fill the log.
+                if (++imagesLogged <= 20)
+                    logMsg("cursor: image %dx%d hotspot (%d,%d), handle %p%s", img[0] << 8 | img[1],
+                           img[2] << 8 | img[3], img[4] << 8 | img[5], img[6] << 8 | img[7],
+                           static_cast<void*>(ci.hCursor), imagesLogged == 20 ? " (no more of these this session)" : "");
             }
             lastCursor = ci.hCursor;
             lastScale = scale;
