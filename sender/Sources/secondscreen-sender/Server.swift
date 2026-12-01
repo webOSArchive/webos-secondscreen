@@ -129,6 +129,92 @@ final class ClientSession {
         return sendMsg(fd, type, payload)
     }
 
+    // Frame fragmentation (protocol v3 `F` bit 1). Set by the reader thread,
+    // read by the frame loop; a torn read just means one more whole frame.
+    private var fragmentFrames = false
+    static let fragmentBytes = 16 * 1024
+
+    // Latest-wins slot for `M`: a position that can't go out right now
+    // because a frame holds the socket waits here, and the frame sender
+    // flushes it between pieces. Only the newest position matters.
+    private let cursorSlotLock = NSLock()
+    private var pendingM: Data?
+    private var parkedAt: Date?        // when the oldest unsent position was parked
+    private var mWaitWorst = 0.0       // ms, since the last cursorWaitStats()
+    private var mWaitSlow = 0          // positions that waited > 50 ms
+
+    /// Delivery delay of `M` since the last call: (worst ms, count over 50 ms).
+    func cursorWaitStats() -> (Double, Int) {
+        cursorSlotLock.lock()
+        defer { mWaitWorst = 0; mWaitSlow = 0; cursorSlotLock.unlock() }
+        return (mWaitWorst, mWaitSlow)
+    }
+
+    /// Relay tick: retry a position parked after the last frame piece had
+    /// already flushed the slot, rather than waiting for the next move.
+    func retryCursor() -> Bool {
+        cursorSlotLock.lock()
+        let parked = pendingM != nil
+        cursorSlotLock.unlock()
+        guard parked, sendLock.try() else { return true }
+        defer { sendLock.unlock() }
+        return flushCursorLocked()
+    }
+
+    /// Call with sendLock held. Sends the parked position, if any.
+    private func flushCursorLocked() -> Bool {
+        cursorSlotLock.lock()
+        let m = pendingM
+        pendingM = nil
+        if m != nil, let t = parkedAt {
+            let ms = Date().timeIntervalSince(t) * 1000
+            mWaitWorst = max(mWaitWorst, ms)
+            if ms > 50 { mWaitSlow += 1 }
+        }
+        parkedAt = nil
+        cursorSlotLock.unlock()
+        guard let m else { return true }
+        return sendMsg(fd, UInt8(ascii: "M"), m)
+    }
+
+    /// The cursor relay's way out. `M` never blocks behind a frame: it's
+    /// parked, then sent by whoever holds the socket next. Anything else
+    /// (the rare `I`) just queues for the lock.
+    private func sendCursor(_ type: UInt8, _ payload: Data) -> Bool {
+        guard type == UInt8(ascii: "M") else { return sendFramed(type, payload) }
+        cursorSlotLock.lock()
+        pendingM = payload
+        if parkedAt == nil { parkedAt = Date() }
+        cursorSlotLock.unlock()
+        guard sendLock.try() else { return true }  // a frame will flush it
+        defer { sendLock.unlock() }
+        return flushCursorLocked()
+    }
+
+    /// One video frame. To a receiver that reassembles them, it goes out in
+    /// pieces (`j` … `j`, then a final `J`) with the socket released between
+    /// pieces and any parked position sent in the gap, so the pointer waits
+    /// for at most one piece rather than a whole ~100 KB frame.
+    private func sendFrame(_ jpeg: Data) -> Bool {
+        guard fragmentFrames, jpeg.count > Self.fragmentBytes else {
+            sendLock.lock()
+            defer { sendLock.unlock() }
+            return sendMsg(fd, UInt8(ascii: "J"), jpeg) && flushCursorLocked()
+        }
+        var off = jpeg.startIndex
+        while off < jpeg.endIndex {
+            let end = min(off + Self.fragmentBytes, jpeg.endIndex)
+            let last = end == jpeg.endIndex
+            sendLock.lock()
+            let ok = sendMsg(fd, UInt8(ascii: last ? "J" : "j"), jpeg.subdata(in: off..<end))
+                && flushCursorLocked()
+            sendLock.unlock()
+            if !ok { return false }
+            off = end
+        }
+        return true
+    }
+
     init(fd: Int32, capture: CaptureEngine, encoder: JPEGEncoder, injector: Injector) {
         self.fd = fd
         self.capture = capture
@@ -176,6 +262,16 @@ final class ClientSession {
                 // v3 feature bits. CURSOR: the receiver draws the pointer
                 // over the last frame, so stop baking it into the video and
                 // stream its position and image instead.
+                // FRAGMENTS: it reassembles `j` pieces, so frames can be cut
+                // up and the pointer slotted between them. A small send
+                // buffer goes with it — whatever sits in the kernel queue is
+                // ahead of the next `M` no matter how we cut the frames.
+                if payload[3] & 0x02 != 0 && !fragmentFrames {
+                    var sndbuf: Int32 = 32 * 1024
+                    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, socklen_t(MemoryLayout<Int32>.size))
+                    fragmentFrames = true
+                    log("client reassembles frames; sending them in \(Self.fragmentBytes / 1024) KB pieces")
+                }
                 if payload[3] & 0x01 != 0 { startCursorOverlay() }
             case UInt8(ascii: "Q"):
                 // Discovery probe: a receiver that found us by sweeping the
@@ -223,10 +319,12 @@ final class ClientSession {
         cursorLock.lock()
         defer { cursorLock.unlock() }
         guard cursorRelay == nil, !sessionOver else { return }
-        let relay = CursorRelay(displayID: capture.display.displayID,
-                                contentW: capture.outW, contentH: capture.outH) {
-            [weak self] type, payload in self?.sendFramed(type, payload) ?? false
-        }
+        let relay = CursorRelay(
+            displayID: capture.display.displayID,
+            contentW: capture.outW, contentH: capture.outH,
+            send: { [weak self] type, payload in self?.sendCursor(type, payload) ?? false },
+            retry: { [weak self] in self?.retryCursor() ?? false },
+            waitStats: { [weak self] in self?.cursorWaitStats() ?? (0, 0) })
         cursorRelay = relay
         capture.setCursorInFrames(false)
         relay.start()
@@ -279,7 +377,7 @@ final class ClientSession {
         // the accept-loop backoff asks whether *capture* is producing, and
         // a screenshot says nothing about that.
         if let pb = capture.snapshot(), let jpeg = encoder.encode(pb) {
-            _ = sendFramed(UInt8(ascii: "J"), jpeg)
+            _ = sendFrame(jpeg)
         }
 
         var sent = 0
@@ -301,7 +399,7 @@ final class ClientSession {
                 let te = Date()
                 guard let jpeg = encoder.encode(pb) else { continue }
                 encodeMS += Date().timeIntervalSince(te) * 1000
-                if !sendFramed(UInt8(ascii: "J"), jpeg) { break loop }
+                if !sendFrame(jpeg) { break loop }
                 sent += 1
                 bytes += jpeg.count
                 if sent % 100 == 0 {

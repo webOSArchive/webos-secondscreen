@@ -17,16 +17,22 @@ final class CursorRelay {
     private let displayID: CGDirectDisplayID
     private let contentRect: CGRect  // where the display sits on the 1024×768 canvas
     private let send: (UInt8, Data) -> Bool
+    private let retry: () -> Bool
+    private let waitStats: () -> (Double, Int)
     private let stopLock = NSLock()
     private var stopped = false
 
     init(displayID: CGDirectDisplayID, contentW: Int, contentH: Int,
-         send: @escaping (UInt8, Data) -> Bool) {
+         send: @escaping (UInt8, Data) -> Bool,
+         retry: @escaping () -> Bool,
+         waitStats: @escaping () -> (Double, Int)) {
         self.displayID = displayID
         contentRect = CGRect(x: Double(JPEGEncoder.canvasW - contentW) / 2,
                              y: Double(JPEGEncoder.canvasH - contentH) / 2,
                              width: Double(contentW), height: Double(contentH))
         self.send = send
+        self.retry = retry
+        self.waitStats = waitStats
     }
 
     func start() {
@@ -53,8 +59,6 @@ final class CursorRelay {
         var tick = 0
         var sentM = 0
         var sentI = 0
-        var slowM = 0          // M sends that waited > 50 ms (behind a frame)
-        var worstM = 0.0       // longest M send this window, ms
         var statsT0 = Date()
         let period = 1.0 / Self.positionHz
         var next = Date()
@@ -74,23 +78,20 @@ final class CursorRelay {
                 p[0] = UInt8(pos.0 >> 8 & 0xff); p[1] = UInt8(pos.0 & 0xff)
                 p[2] = UInt8(pos.1 >> 8 & 0xff); p[3] = UInt8(pos.1 & 0xff)
                 p[4] = pos.2
-                let ts = Date()
                 if !send(UInt8(ascii: "M"), p) { break }
-                let ms = Date().timeIntervalSince(ts) * 1000
-                worstM = max(worstM, ms)
-                if ms > 50 { slowM += 1 }
                 lastPos = pos
                 sentM += 1
-            }
+            } else if !retry() { break }
 
             tick += 1
             let dt = Date().timeIntervalSince(statsT0)
             if dt >= 10 {
+                let (worst, slow) = waitStats()
                 if sentM > 0 || sentI > 0 {
-                    log(String(format: "cursor: %.1f M/s, %d images in %.0fs; M send worst %.0f ms, %d over 50 ms",
-                               Double(sentM) / dt, sentI, dt, worstM, slowM))
+                    log(String(format: "cursor: %.1f M/s, %d images in %.0fs; M waited worst %.0f ms, %d over 50 ms",
+                               Double(sentM) / dt, sentI, dt, worst, slow))
                 }
-                sentM = 0; sentI = 0; slowM = 0; worstM = 0; statsT0 = Date()
+                sentM = 0; sentI = 0; statsT0 = Date()
             }
 
             // Fixed-rate schedule; if we fell behind (a send waited on a
