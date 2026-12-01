@@ -22,9 +22,27 @@ APP="$OUT/$APP_NAME.app"
 SIGN_ID="${SIGN_ID:-$(security find-identity -v -p codesigning | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-notary}"
 
-echo "==> building (release)"
-swift build -c release
-BIN=".build/release/secondscreen-sender"
+# Universal (Apple Silicon + Intel). An Intel-only build runs under Rosetta
+# on Apple Silicon, which macOS now warns is going away. SwiftPM builds
+# several architectures in one go only with Xcode's build system, so find
+# Xcode (DEVELOPER_DIR, then xcode-select, then /Applications/Xcode*.app)
+# and use it for this script only. The system's own selection is unchanged.
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    DEVELOPER_DIR="$(xcode-select -p)"
+    if [[ "$DEVELOPER_DIR" == *CommandLineTools* ]]; then
+        XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort | tail -1)"
+        [[ -n "$XCODE_APP" ]] || { echo "universal build needs Xcode (only Command Line Tools found)" >&2; exit 1; }
+        DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+    fi
+fi
+export DEVELOPER_DIR
+
+echo "==> building (release, universal, $DEVELOPER_DIR)"
+swift build -c release --arch arm64 --arch x86_64
+BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/secondscreen-sender"
+for arch in arm64 x86_64; do
+    lipo "$BIN" -verify_arch "$arch" || { echo "build is missing $arch" >&2; exit 1; }
+done
 
 echo "==> icon"
 rm -rf "$OUT"; mkdir -p "$OUT/AppIcon.iconset"

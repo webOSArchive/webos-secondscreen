@@ -50,6 +50,13 @@ Arrange Displays… / Quit. When launched from Finder, logs go to
 NOTARIZE=1 ./package-app.sh     # + notarize & staple (see below)
 ```
 
+The app is **universal** (Apple Silicon + Intel; since 0.5.0), which
+needs full Xcode, not just the Command Line Tools: SwiftPM builds several
+architectures at once only with Xcode's build system. The script finds
+Xcode by itself (`DEVELOPER_DIR`, then `xcode-select`, then
+`/Applications/Xcode*.app`) without changing the system's selection.
+Plain `swift build` for development still builds just for this Mac.
+
 Produces `dist/webOS Second Screen.app` (icon from `../meta/`,
 bundle id `org.webosarchive.secondscreen.sender`, LSUIElement). One-time
 notarization credential setup:
