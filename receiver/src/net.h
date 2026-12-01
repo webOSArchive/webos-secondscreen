@@ -53,6 +53,20 @@ int net_take_discovered(char *host, size_t hostlen);
  * buf and cap must start as NULL/0 and belong to the caller between calls. */
 size_t net_take_frame(uint8_t **buf, size_t *cap);
 
+/* Cursor overlay (protocol v3). We advertise NET_FEAT_CURSOR in an 'F'
+ * message; a sender that understands it stops baking the pointer into
+ * frames and sends 'M' (position) and 'I' (image, RGBA straight alpha,
+ * <= NET_CURSOR_MAX square) instead, which we draw over the last frame.
+ * net_take_cursor fills the latest state and returns non-zero if it
+ * changed since the last call (it reads as hidden while disconnected or
+ * before the first 'M'). net_take_cursor_image copies a new image into
+ * rgba (NET_CURSOR_MAX^2 * 4 bytes) and returns non-zero only if one
+ * arrived since the last call. */
+#define NET_FEAT_CURSOR 0x01
+#define NET_CURSOR_MAX  64
+int net_take_cursor(int *x, int *y, int *visible);
+int net_take_cursor_image(uint8_t *rgba, int *w, int *h, int *hot_x, int *hot_y);
+
 void net_send_touch(int finger, int action, int x, int y);
 void net_send_key(int sym, int down);
 

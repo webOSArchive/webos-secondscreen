@@ -76,6 +76,14 @@
 #define SAVER_TICK_MS 33     /* ~30 fps animation */
 
 static GLuint s_tex;
+static int s_frame_w = SCREEN_W, s_frame_h = SCREEN_H;
+
+/* Cursor overlay (protocol v3): its own RGBA texture, drawn blended over
+ * the frame. The sender's 'I' image replaces the built-in arrow. */
+static GLuint s_cur_tex;
+static int s_cur_w, s_cur_h, s_cur_hx, s_cur_hy;
+static int s_cur_x, s_cur_y, s_cur_vis;
+static uint8_t s_cur_rgba[NET_CURSOR_MAX * NET_CURSOR_MAX * 4];
 static GLfloat s_verts[8] = { 0, 0, SCREEN_W, 0, 0, SCREEN_H, SCREEN_W, SCREEN_H };
 static GLfloat s_texco[8];
 
@@ -277,6 +285,7 @@ static void set_texwin(GLfloat u0, GLfloat v0, GLfloat u1, GLfloat v1)
  * icon-sized quad — every screen/frame repaint goes through here) */
 static void set_frame_size(int w, int h)
 {
+    s_frame_w = w; s_frame_h = h;
     set_quad(0, 0, SCREEN_W, SCREEN_H);
     set_texwin(0, 0, (GLfloat)w / TEX_W, (GLfloat)h / TEX_H);
 }
@@ -304,6 +313,67 @@ static int saver_load_icon(void)
     glTexSubImage2D(GL_TEXTURE_2D, 0, 1, SAVER_TEX_Y + 1, w, h,
                     GL_RGB, GL_UNSIGNED_SHORT_5_6_5, s_rgb);
     return 1;
+}
+
+/* Built-in arrow, used until the sender sends its own cursor image:
+ * '#' black outline, '.' white fill. Hotspot at the tip. */
+static const char *const k_arrow[] = {
+    "#",           "##",          "#.#",         "#..#",
+    "#...#",       "#....#",      "#.....#",     "#......#",
+    "#.......#",   "#........#",  "#.........#", "#......####",
+    "#...#..#",    "#..##..#",    "#.#  #..#",   "##   #..#",
+    "#     #..#",  "      #..#",  "       ##",
+};
+
+static void cursor_upload(void)
+{
+    glBindTexture(GL_TEXTURE_2D, s_cur_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s_cur_w, s_cur_h,
+                    GL_RGBA, GL_UNSIGNED_BYTE, s_cur_rgba);
+    glBindTexture(GL_TEXTURE_2D, s_tex);
+}
+
+static void cursor_setup(void)
+{
+    int x, y, rows = (int)(sizeof k_arrow / sizeof k_arrow[0]);
+    memset(s_cur_rgba, 0, sizeof s_cur_rgba);
+    s_cur_w = 11; s_cur_h = rows; s_cur_hx = s_cur_hy = 0;
+    for (y = 0; y < rows; y++)
+        for (x = 0; k_arrow[y][x] && x < s_cur_w; x++) {
+            uint8_t *p = s_cur_rgba + (y * s_cur_w + x) * 4;
+            char c = k_arrow[y][x];
+            if (c == ' ') continue;
+            p[0] = p[1] = p[2] = (c == '.') ? 255 : 0;
+            p[3] = 255;
+        }
+    glGenTextures(1, &s_cur_tex);
+    glBindTexture(GL_TEXTURE_2D, s_cur_tex);
+    /* drawn 1:1 at whole-pixel positions: nearest keeps it crisp */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, NET_CURSOR_MAX, NET_CURSOR_MAX, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, s_tex);
+    cursor_upload();
+}
+
+/* Blend the cursor over the frame just drawn, then put the frame quad and
+ * texture back the way every other draw path expects them. */
+static void cursor_draw(void)
+{
+    GLfloat x0 = (GLfloat)(s_cur_x - s_cur_hx), y0 = (GLfloat)(s_cur_y - s_cur_hy);
+    glBindTexture(GL_TEXTURE_2D, s_cur_tex);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    set_quad(x0, y0, x0 + s_cur_w, y0 + s_cur_h);
+    set_texwin(0, 0, (GLfloat)s_cur_w / NET_CURSOR_MAX,
+               (GLfloat)s_cur_h / NET_CURSOR_MAX);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    glBindTexture(GL_TEXTURE_2D, s_tex);
+    set_frame_size(s_frame_w, s_frame_h);
 }
 
 int main(int argc, char *argv[])
@@ -369,6 +439,7 @@ int main(int argc, char *argv[])
     fprintf(stderr, "video mode: %dx%d\n", screen->w, screen->h);
     SDL_ShowCursor(SDL_DISABLE);
     gl_setup();
+    cursor_setup();
     saver_ok = saver_load_icon();
     show_waiting();
 
@@ -400,10 +471,20 @@ int main(int argc, char *argv[])
                 }
                 if (prompt) break;   /* prompt swallows touches */
                 net_send_touch(ev.button.which, 0, ev.button.x, ev.button.y);
+                if (s_cur_vis && ev.button.which == 0) {
+                    /* the injector warps the real pointer here anyway;
+                     * don't wait a round trip to show it */
+                    s_cur_x = ev.button.x; s_cur_y = ev.button.y;
+                    dirty = 1;
+                }
                 break;
             case SDL_MOUSEMOTION:
                 if (saver || prompt) break;
                 net_send_touch(ev.motion.which, 1, ev.motion.x, ev.motion.y);
+                if (s_cur_vis && ev.motion.which == 0) {
+                    s_cur_x = ev.motion.x; s_cur_y = ev.motion.y;
+                    dirty = 1;
+                }
                 break;
             case SDL_MOUSEBUTTONUP:
                 if (saver) break;
@@ -559,6 +640,22 @@ int main(int argc, char *argv[])
             }
         }
 
+        {
+            int cx, cy, cv, w, h, hx, hy;
+            if (net_take_cursor(&cx, &cy, &cv)) {
+                if (cv != s_cur_vis)
+                    fprintf(stderr, "cursor: %s\n", cv ? "shown" : "hidden");
+                s_cur_x = cx; s_cur_y = cy; s_cur_vis = cv;
+                dirty = 1;
+            }
+            if (net_take_cursor_image(s_cur_rgba, &w, &h, &hx, &hy)) {
+                s_cur_w = w; s_cur_h = h; s_cur_hx = hx; s_cur_hy = hy;
+                cursor_upload();
+                fprintf(stderr, "cursor: image %dx%d hot %d,%d\n", w, h, hx, hy);
+                dirty = 1;
+            }
+        }
+
         /* nothing from the sender for longer than a reconnect takes:
          * the last frame is stale, fall back to the waiting screen */
         if (!prompt && have_frame) {
@@ -606,6 +703,8 @@ int main(int argc, char *argv[])
                            (GLfloat)(SAVER_TEX_Y + 1 + SAVER_ICON_H) / TEX_H);
             }
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            if (s_cur_vis && have_frame && !saver && !prompt)
+                cursor_draw();
             {
                 Uint32 ts = SDL_GetTicks();
                 SDL_GL_SwapBuffers();

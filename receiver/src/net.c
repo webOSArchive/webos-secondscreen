@@ -155,6 +155,15 @@ static uint8_t *s_frame;
 static size_t   s_frame_len, s_frame_cap;
 static uint32_t s_seq, s_taken_seq;
 
+/* Cursor overlay (protocol v3): latest pointer position and image from
+ * the sender's 'M' / 'I' messages, picked up by the render loop. */
+static pthread_mutex_t s_cur_mx = PTHREAD_MUTEX_INITIALIZER;
+static int s_cur_x, s_cur_y, s_cur_vis;
+static uint32_t s_cur_seq, s_cur_taken;
+static uint8_t s_cur_img[NET_CURSOR_MAX * NET_CURSOR_MAX * 4];
+static int s_cur_w, s_cur_h, s_cur_hx, s_cur_hy;
+static uint32_t s_img_seq, s_img_taken;
+
 static uint32_t now_ms(void);
 static void heartbeat_tick(void);
 
@@ -227,6 +236,24 @@ static void send_hello(void)
     p[2] = 768 >> 8;  p[3] = 768 & 0xff;
     p[4] = PROTO_VERSION;
     send_msg('H', p, 5);
+}
+
+/* Protocol v3 feature bits, right behind the hello. An older sender logs
+ * the type as unknown once and drains it by length. */
+static void send_features(void)
+{
+    uint8_t p[4] = { 0, 0, 0, NET_FEAT_CURSOR };
+    send_msg('F', p, 4);
+}
+
+static void cursor_set(int x, int y, int vis)
+{
+    pthread_mutex_lock(&s_cur_mx);
+    if (x != s_cur_x || y != s_cur_y || vis != s_cur_vis) {
+        s_cur_x = x; s_cur_y = y; s_cur_vis = vis;
+        s_cur_seq++;
+    }
+    pthread_mutex_unlock(&s_cur_mx);
 }
 
 static void tune_socket(int fd)
@@ -511,6 +538,8 @@ static void *net_thread(void *arg)
         s_connected = 1;
         s_ping_ms = 0;          /* until this sender asks for a heartbeat */
         send_hello();
+        send_features();
+        cursor_set(0, 0, 0);    /* hidden until this sender sends an 'M' */
 
         while (s_run) {
             uint8_t hdr[5];
@@ -564,11 +593,31 @@ static void *net_thread(void *arg)
                 if (len >= 6)
                     take_preference(scratch + 2, host, port);
             }
+            else if (hdr[0] == 'M' && len >= 5) {
+                cursor_set((scratch[0] << 8) | scratch[1],
+                           (scratch[2] << 8) | scratch[3], scratch[4] & 1);
+            } else if (hdr[0] == 'I' && len >= 8) {
+                int w = (scratch[0] << 8) | scratch[1];
+                int h = (scratch[2] << 8) | scratch[3];
+                if (w < 1 || h < 1 || w > NET_CURSOR_MAX || h > NET_CURSOR_MAX ||
+                    len < 8u + (uint32_t)(w * h * 4)) {
+                    fprintf(stderr, "net: bad cursor image %dx%d len %u\n", w, h, len);
+                } else {
+                    pthread_mutex_lock(&s_cur_mx);
+                    memcpy(s_cur_img, scratch + 8, (size_t)(w * h * 4));
+                    s_cur_w = w; s_cur_h = h;
+                    s_cur_hx = (scratch[4] << 8) | scratch[5];
+                    s_cur_hy = (scratch[6] << 8) | scratch[7];
+                    s_img_seq++;
+                    pthread_mutex_unlock(&s_cur_mx);
+                }
+            }
             /* 'P' ping and unknown types: ignored. Our own heartbeat goes
              * out from read_full(), on its own clock. */
         }
 
         s_connected = 0;
+        cursor_set(0, 0, 0);
         pthread_mutex_lock(&s_send_mx);
         s_fd = -1;
         pthread_mutex_unlock(&s_send_mx);
@@ -709,4 +758,29 @@ void net_send_key(int sym, int down)
     p[0] = (uint8_t)(sym >> 8); p[1] = (uint8_t)sym;
     p[2] = (uint8_t)(down ? 1 : 0);
     send_msg('K', p, 3);
+}
+
+int net_take_cursor(int *x, int *y, int *visible)
+{
+    int changed;
+    pthread_mutex_lock(&s_cur_mx);
+    changed = s_cur_seq != s_cur_taken;
+    s_cur_taken = s_cur_seq;
+    *x = s_cur_x; *y = s_cur_y; *visible = s_cur_vis;
+    pthread_mutex_unlock(&s_cur_mx);
+    return changed;
+}
+
+int net_take_cursor_image(uint8_t *rgba, int *w, int *h, int *hot_x, int *hot_y)
+{
+    int changed;
+    pthread_mutex_lock(&s_cur_mx);
+    changed = s_img_seq != s_img_taken;
+    if (changed) {
+        s_img_taken = s_img_seq;
+        memcpy(rgba, s_cur_img, (size_t)(s_cur_w * s_cur_h * 4));
+        *w = s_cur_w; *h = s_cur_h; *hot_x = s_cur_hx; *hot_y = s_cur_hy;
+    }
+    pthread_mutex_unlock(&s_cur_mx);
+    return changed;
 }
