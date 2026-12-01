@@ -14,6 +14,9 @@ virtual 1024×768 display, streams it to the TouchPad over WiFi at
   windows dragged onto it appear on the TouchPad.
 - **Touch control**: tap, drag, double-tap on the TouchPad → mouse on
   the Mac.
+- **A smooth pointer**: the TouchPad draws the mouse cursor itself, from
+  position updates sent up to 60 times a second, so the pointer tracks your
+  hand even when the video behind it updates slowly (since 0.5).
 - **Plug-and-play setup**: connect the TouchPad over USB once, open the
   Mac app — it configures and launches the receiver automatically
   (streaming itself runs over WiFi).

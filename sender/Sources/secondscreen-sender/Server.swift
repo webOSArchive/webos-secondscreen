@@ -18,7 +18,7 @@ private func installWakeObserver() {
     }
 }
 
-let PROTO_VERSION: UInt8 = 2
+let PROTO_VERSION: UInt8 = 3
 
 /// How often we ask a client to send its `P` heartbeat, and how long we let
 /// one go quiet before dropping the session. Both only ever apply to a client
