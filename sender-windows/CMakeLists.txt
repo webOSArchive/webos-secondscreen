@@ -10,6 +10,7 @@ add_executable(secondscreen-sender
     src/main.cpp
     src/log.cpp
     src/capture.cpp
+    src/cursor.cpp
     src/encoder.cpp
     src/injector.cpp
     src/netinfo.cpp

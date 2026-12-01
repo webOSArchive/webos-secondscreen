@@ -8,6 +8,7 @@
 
 #include "canvas.h"
 #include "capture.h"
+#include "cursor.h"
 #include "encoder.h"
 #include "injector.h"
 #include "log.h"
@@ -17,13 +18,15 @@
 #include <cctype>
 #include <cstdlib>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <utility>
 #include <mutex>
 #include <thread>
 #include <vector>
 
-// Diagnostic only: PROTOCOL.md forbids inferring anything from it. 2 until
-// milestone 3 brings `F`, `M`, `I` and `j`.
-static constexpr uint8_t kProtoVersion = 2;
+// Diagnostic only: PROTOCOL.md forbids inferring anything from it.
+static constexpr uint8_t kProtoVersion = 3;
 
 /// How often we ask a client to send its `P` heartbeat, and how long we let
 /// one go quiet before dropping the session. Both only ever apply to a
@@ -59,6 +62,12 @@ static void installWakeObserver() {
 // link must be abortable from the reader thread when the client's
 // heartbeat stops.
 
+/// Why the last sendAll/recvFull on this thread failed: a Winsock error
+/// (10060 WSAETIMEDOUT = retransmission or keepalive gave up, 10054 reset,
+/// 10053 aborted), or 0 for an orderly close or our own abort. Logged when a
+/// session ends, so a drop says which mechanism caught it.
+static thread_local int t_sockErr = 0;
+
 /// >0 ready, 0 timed out, <0 error.
 static int waitSocket(SOCKET s, bool forWrite, int ms) {
     fd_set fs;
@@ -69,6 +78,7 @@ static int waitSocket(SOCKET s, bool forWrite, int ms) {
 }
 
 static bool sendAll(SOCKET s, const uint8_t* p, size_t n, const std::atomic<bool>& abort) {
+    t_sockErr = 0;
     size_t off = 0;
     while (off < n) {
         if (abort) return false;
@@ -77,10 +87,15 @@ static bool sendAll(SOCKET s, const uint8_t* p, size_t n, const std::atomic<bool
             off += size_t(r);
             continue;
         }
-        if (r == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
-            if (waitSocket(s, true, 500) < 0) return false;
+        int e = WSAGetLastError();
+        if (r == SOCKET_ERROR && e == WSAEWOULDBLOCK) {
+            if (waitSocket(s, true, 500) < 0) {
+                t_sockErr = WSAGetLastError();
+                return false;
+            }
             continue;
         }
+        t_sockErr = e;
         return false;
     }
     return true;
@@ -103,6 +118,7 @@ static bool sendMsg(SOCKET s, uint8_t type, const uint8_t* payload, size_t n, co
 /// indefinitely.
 static bool recvFull(SOCKET s, uint8_t* buf, size_t n, const std::function<bool()>& giveUp,
                      const std::atomic<bool>& abort) {
+    t_sockErr = 0;
     size_t got = 0;
     while (got < n) {
         if (abort) return false;
@@ -111,14 +127,19 @@ static bool recvFull(SOCKET s, uint8_t* buf, size_t n, const std::function<bool(
             if (giveUp()) return false;
             continue;
         }
-        if (w < 0) return false;
+        if (w < 0) {
+            t_sockErr = WSAGetLastError();
+            return false;
+        }
         int r = recv(s, reinterpret_cast<char*>(buf + got), int(n - got), 0);
         if (r > 0) {
             got += size_t(r);
             continue;
         }
         if (r == 0) return false;
-        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+        int e = WSAGetLastError();
+        if (e == WSAEWOULDBLOCK) continue;
+        t_sockErr = e;
         return false;
     }
     return true;
@@ -155,9 +176,9 @@ public:
     SessionResult run();
 
 private:
-    // Frames go out from run() while the discovery reply goes out from
-    // readLoop(); without the lock the two sends could interleave and shred
-    // the framing.
+    // Frames go out from run(), the discovery reply from readLoop() and the
+    // pointer from the cursor relay; without the lock their sends could
+    // interleave and shred the framing.
     bool sendFramed(uint8_t type, const uint8_t* p = nullptr, size_t n = 0) {
         std::lock_guard<std::mutex> l(sendLock_);
         return sendMsg(fd_, type, p, n, dead_);
@@ -165,6 +186,13 @@ private:
     bool sendAdvert();
     bool clientQuiet();
     void readLoop();
+    void startCursorOverlay();
+
+    bool sendFrame(const std::vector<uint8_t>& jpeg);
+    bool sendCursor(uint8_t type, const std::vector<uint8_t>& payload);
+    bool retryCursor();
+    bool flushCursorLocked();
+    std::pair<double, int> cursorWaitStats();
 
     SOCKET fd_;
     CaptureEngine& cap_;
@@ -175,7 +203,110 @@ private:
     // Reader thread only (readLoop and the giveUp check it passes down).
     ULONGLONG lastRx_ = GetTickCount64();
     bool heartbeatArmed_ = false;
+
+    // Frame fragmentation (v3 `F` bit 1). Set by the reader, read by the
+    // frame loop.
+    std::atomic<bool> fragmentFrames_{false};
+    static constexpr size_t kFragmentBytes = 16 * 1024;
+
+    // Latest-wins slot for `M`: a position that can't go out right now
+    // because a frame holds the socket waits here, and the frame sender
+    // flushes it between pieces. Only the newest position matters.
+    std::mutex cursorSlotLock_;
+    std::optional<std::vector<uint8_t>> pendingM_;
+    std::optional<ULONGLONG> parkedAtUs_;  // when the oldest unsent position was parked
+    double mWaitWorstMs_ = 0;              // since the last cursorWaitStats()
+    int mWaitSlow_ = 0;                    // positions that waited > 50 ms
+
+    // The v3 cursor overlay: started by the reader on `F`, stopped by run().
+    std::mutex cursorLock_;
+    std::unique_ptr<CursorRelay> cursorRelay_;
+    bool sessionOver_ = false;
 };
+
+static ULONGLONG nowUs() {
+    static const double usPerTick = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return 1e6 / double(f.QuadPart);
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return ULONGLONG(double(c.QuadPart) * usPerTick);
+}
+
+/// Delivery delay of `M` since the last call: (worst ms, count over 50 ms).
+std::pair<double, int> ClientSession::cursorWaitStats() {
+    std::lock_guard<std::mutex> l(cursorSlotLock_);
+    auto r = std::make_pair(mWaitWorstMs_, mWaitSlow_);
+    mWaitWorstMs_ = 0;
+    mWaitSlow_ = 0;
+    return r;
+}
+
+/// Call with sendLock_ held. Sends the parked position, if any.
+bool ClientSession::flushCursorLocked() {
+    std::optional<std::vector<uint8_t>> m;
+    {
+        std::lock_guard<std::mutex> l(cursorSlotLock_);
+        m.swap(pendingM_);
+        if (m && parkedAtUs_) {
+            double ms = double(nowUs() - *parkedAtUs_) / 1000.0;
+            mWaitWorstMs_ = std::max(mWaitWorstMs_, ms);
+            if (ms > 50) mWaitSlow_++;
+        }
+        parkedAtUs_.reset();
+    }
+    if (!m) return true;
+    return sendMsg(fd_, 'M', m->data(), m->size(), dead_);
+}
+
+/// Relay tick: retry a position parked after the last frame piece had
+/// already flushed the slot, rather than waiting for the next move.
+bool ClientSession::retryCursor() {
+    {
+        std::lock_guard<std::mutex> l(cursorSlotLock_);
+        if (!pendingM_) return true;
+    }
+    std::unique_lock<std::mutex> s(sendLock_, std::try_to_lock);
+    if (!s.owns_lock()) return true;
+    return flushCursorLocked();
+}
+
+/// The cursor relay's way out. `M` never blocks behind a frame: it's
+/// parked, then sent by whoever holds the socket next. Anything else (the
+/// rare `I`) just queues for the lock.
+bool ClientSession::sendCursor(uint8_t type, const std::vector<uint8_t>& payload) {
+    if (type != 'M') return sendFramed(type, payload.data(), payload.size());
+    {
+        std::lock_guard<std::mutex> l(cursorSlotLock_);
+        pendingM_ = payload;
+        if (!parkedAtUs_) parkedAtUs_ = nowUs();
+    }
+    std::unique_lock<std::mutex> s(sendLock_, std::try_to_lock);
+    if (!s.owns_lock()) return true;  // a frame will flush it
+    return flushCursorLocked();
+}
+
+/// One video frame. To a receiver that reassembles them, it goes out in
+/// pieces (`j` … `j`, then a final `J`) with the socket released between
+/// pieces and any parked position sent in the gap, so the pointer waits for
+/// at most one piece rather than a whole frame.
+bool ClientSession::sendFrame(const std::vector<uint8_t>& jpeg) {
+    if (!fragmentFrames_ || jpeg.size() <= kFragmentBytes) {
+        std::lock_guard<std::mutex> l(sendLock_);
+        return sendMsg(fd_, 'J', jpeg.data(), jpeg.size(), dead_) && flushCursorLocked();
+    }
+    for (size_t off = 0; off < jpeg.size();) {
+        size_t end = std::min(off + kFragmentBytes, jpeg.size());
+        bool last = end == jpeg.size();
+        std::lock_guard<std::mutex> l(sendLock_);
+        if (!sendMsg(fd_, last ? 'J' : 'j', jpeg.data() + off, end - off, dead_) || !flushCursorLocked())
+            return false;
+        off = end;
+    }
+    return true;
+}
 
 /// What we are, and what we want from the client. A pre-v2 receiver drains
 /// the payload by length and ignores the type (every released one does), so
@@ -203,6 +334,18 @@ bool ClientSession::clientQuiet() {
     return true;
 }
 
+void ClientSession::startCursorOverlay() {
+    std::lock_guard<std::mutex> l(cursorLock_);
+    if (cursorRelay_ || sessionOver_) return;
+    cursorRelay_ = std::make_unique<CursorRelay>(
+        [this] { return cap_.desktopRect(); },
+        [this](uint8_t type, const std::vector<uint8_t>& p) { return sendCursor(type, p); },
+        [this] { return retryCursor(); }, [this] { return cursorWaitStats(); });
+    cap_.setCursorInFrames(false);
+    cursorRelay_->start();
+    logMsg("client draws its own cursor; streaming pointer position instead");
+}
+
 void ClientSession::readLoop() {
     const std::function<bool()> quiet = [this] { return clientQuiet(); };
     std::vector<uint8_t> payload;
@@ -226,6 +369,23 @@ void ClientSession::readLoop() {
                 heartbeatArmed_ = true;
                 logMsg("client sends heartbeats; dead-client detection armed");
             }
+            break;
+        case 'F':
+            // v3 feature bits. FRAGMENTS: the receiver reassembles `j`
+            // pieces, so frames can be cut up and the pointer slotted
+            // between them. A small send buffer goes with it — whatever sits
+            // in the kernel queue is ahead of the next `M` no matter how we
+            // cut the frames. CURSOR: the receiver draws the pointer over the
+            // last frame, so stop baking it into the video and stream its
+            // position and image instead.
+            if (len < 4) break;
+            if ((payload[3] & 0x02) && !fragmentFrames_) {
+                int sndbuf = 32 * 1024;
+                setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof sndbuf);
+                fragmentFrames_ = true;
+                logMsg("client reassembles frames; sending them in %zu KB pieces", kFragmentBytes / 1024);
+            }
+            if (payload[3] & 0x01) startCursorOverlay();
             break;
         case 'Q': {
             // Discovery probe: a receiver that found us by sweeping the
@@ -269,6 +429,12 @@ void ClientSession::readLoop() {
             break;
         }
     }
+    if (!dead_) {
+        if (t_sockErr)
+            logMsg("client: receive failed (Winsock error %d)", t_sockErr);
+        else if (!heartbeatArmed_ || GetTickCount64() - lastRx_ <= kClientSilenceMs)
+            logMsg("client closed the connection");
+    }
     dead_ = true;
     shutdown(fd_, SD_BOTH);
     // Wake the frame loop now. On a static screen it would otherwise sit
@@ -290,9 +456,10 @@ SessionResult ClientSession::run() {
     double encodeMs = 0;
     size_t bytes = 0;
     ULONGLONG t0 = GetTickCount64();
-    LARGE_INTEGER qf;
-    QueryPerformanceFrequency(&qf);
     std::vector<uint8_t> jpeg;
+    auto sendFailed = [&](const char* what) {
+        if (!dead_ && t_sockErr) logMsg("client: %s failed (Winsock error %d)", what, t_sockErr);
+    };
     for (;;) {
         Frame f;
         Take t = cap_.mailbox.take(3000, f);
@@ -304,15 +471,19 @@ SessionResult ClientSession::run() {
         if (dead_) break;
         if (t == Take::Timeout) {
             // Static screen: the keepalive doubles as dead-client detection.
-            if (!sendFramed('P')) break;
+            if (!sendFramed('P')) {
+                sendFailed("ping");
+                break;
+            }
             continue;
         }
-        LARGE_INTEGER a, b;
-        QueryPerformanceCounter(&a);
-        if (!enc_.encode(f, true, jpeg)) continue;
-        QueryPerformanceCounter(&b);
-        encodeMs += double(b.QuadPart - a.QuadPart) * 1000.0 / double(qf.QuadPart);
-        if (!sendFramed('J', jpeg.data(), jpeg.size())) break;
+        ULONGLONG a = nowUs();
+        if (!enc_.encode(f, cap_.cursorInFrames(), jpeg)) continue;
+        encodeMs += double(nowUs() - a) / 1000.0;
+        if (!sendFrame(jpeg)) {
+            sendFailed("frame send");
+            break;
+        }
         res.framesSent++;
         bytes += jpeg.size();
         if (res.framesSent % 100 == 0) {
@@ -327,6 +498,11 @@ SessionResult ClientSession::run() {
     dead_ = true;
     shutdown(fd_, SD_BOTH);  // unblock the reader if it's still waiting
     reader.join();
+    {
+        std::lock_guard<std::mutex> l(cursorLock_);
+        sessionOver_ = true;
+        if (cursorRelay_) cursorRelay_->stop();  // its sends abort on dead_
+    }
     logMsg("client dropped (%d frames sent)", res.framesSent);
     return res;
 }

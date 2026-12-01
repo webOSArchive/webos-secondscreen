@@ -127,6 +127,17 @@ CaptureEngine::CaptureEngine(int fps, std::wstring gdiName, bool cursorInFrames)
 
 CaptureEngine::~CaptureEngine() { stop(); }
 
+void CaptureEngine::setCursorInFrames(bool on) {
+    cursorInFrames_ = on;
+    Frame f;
+    {
+        std::lock_guard<std::mutex> l(lastLock_);
+        f = last_;
+    }
+    if (f.pixels) mailbox.put(std::move(f));
+    logMsg("capture: cursor %s", on ? "baked into frames" : "left to the receiver");
+}
+
 RECT CaptureEngine::desktopRect() const {
     std::lock_guard<std::mutex> l(rectLock_);
     return desktop_;
@@ -251,7 +262,6 @@ bool CaptureEngine::cursorMoved() {
 void CaptureEngine::loop() {
     bool reopenLogged = false;
     ULONGLONG goneSince = 0;
-    Frame last;
     while (!stopping_) {
         if (!dup_->dupl) {
             std::string err;
@@ -345,7 +355,10 @@ void CaptureEngine::loop() {
             }
             dup_->dupl->ReleaseFrame();
             if (newImage && ok) {
-                last = fr;
+                {
+                    std::lock_guard<std::mutex> l(lastLock_);
+                    last_ = fr;
+                }
                 mailbox.put(std::move(fr));
                 cursorMoved();  // the frame is composed with the pointer as of now
                 put = true;
@@ -354,9 +367,16 @@ void CaptureEngine::loop() {
 
         // Only the pointer changed: send the last image again so the
         // encoder bakes the pointer in at its new place.
-        if (!put && cursorInFrames_ && last.pixels && cursorMoved()) {
-            mailbox.put(last);
-            put = true;
+        if (!put && cursorInFrames_ && cursorMoved()) {
+            Frame f;
+            {
+                std::lock_guard<std::mutex> l(lastLock_);
+                f = last_;
+            }
+            if (f.pixels) {
+                mailbox.put(std::move(f));
+                put = true;
+            }
         }
         // Frame-rate cap. Desktop Duplication accumulates changes while
         // we sleep, so the next acquire still returns the latest image.

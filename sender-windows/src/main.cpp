@@ -11,6 +11,7 @@
 #include <timeapi.h>
 
 #include "capture.h"
+#include "cursor.h"
 #include "log.h"
 #include "netinfo.h"
 #include "server.h"
@@ -29,7 +30,8 @@ static void usage() {
         "  --quality Q       JPEG quality 0.0-1.0 (default 0.6)\n"
         "  --display N       mirror display index N (default 0, the primary; see --list-displays)\n"
         "  --dry-run         log touch/key injection instead of performing it\n"
-        "  --list-displays   list capturable displays and exit\n");
+        "  --list-displays   list capturable displays and exit\n"
+        "  --cursor-sheet F  (developer) render the standard pointers as the receiver would, to PNG F\n");
     exit(2);
 }
 
@@ -54,6 +56,7 @@ int wmain(int argc, wchar_t** argv) {
 
     ServerOptions o;
     bool list = false;
+    std::wstring sheet;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         auto value = [&]() -> std::wstring {
@@ -66,7 +69,15 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--display" || a == L"--mirror") o.displayIndex = _wtoi(value().c_str());
         else if (a == L"--dry-run") o.dryRun = true;
         else if (a == L"--list-displays") list = true;
+        else if (a == L"--cursor-sheet") sheet = value();
         else usage();
+    }
+
+    if (!sheet.empty()) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool ok = CursorRelay::writeSheet(sheet);
+        printf("%s\n", ok ? "cursor sheet written" : "cursor sheet failed");
+        return ok ? 0 : 1;
     }
 
     if (list) {

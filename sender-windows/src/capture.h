@@ -67,6 +67,13 @@ public:
     /// The display's current place on the virtual desktop.
     RECT desktopRect() const;
 
+    /// Whether frames carry the pointer (the encoder draws it in). Turned
+    /// off once the receiver draws its own (protocol v3 `F`). Turning it
+    /// off re-sends the last image: on a static screen nothing else would
+    /// replace the frame with the baked pointer still in it.
+    void setCursorInFrames(bool on);
+    bool cursorInFrames() const { return cursorInFrames_; }
+
 private:
     struct Dup;  // D3D/DXGI objects, capture thread only (plus start())
     bool open(std::string& err, bool& displayGone);
@@ -75,7 +82,9 @@ private:
 
     const int intervalMs_;
     const std::wstring gdiName_;
-    const bool cursorInFrames_;
+    std::atomic<bool> cursorInFrames_;
+    std::mutex lastLock_;
+    Frame last_;  // the newest image, for re-sending
     std::unique_ptr<Dup> dup_;
     std::thread thread_;
     std::atomic<bool> stopping_{false};
