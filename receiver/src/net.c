@@ -242,7 +242,7 @@ static void send_hello(void)
  * the type as unknown once and drains it by length. */
 static void send_features(void)
 {
-    uint8_t p[4] = { 0, 0, 0, NET_FEAT_CURSOR };
+    uint8_t p[4] = { 0, 0, 0, NET_FEAT_CURSOR | NET_FEAT_FRAGMENTS };
     send_msg('F', p, 4);
 }
 
@@ -464,6 +464,9 @@ static void *net_thread(void *arg)
 {
     uint8_t *scratch = NULL;
     size_t scratch_cap = 0;
+    /* a frame being reassembled from 'j' pieces (NET_FEAT_FRAGMENTS) */
+    uint8_t *pend = NULL;
+    size_t pend_len = 0, pend_cap = 0;
     int fails = 0, swept = 0, silents = 0;
     int known_good = 0;   /* this episode began when a working link dropped */
     uint32_t ep_start = now_ms(), last_sweep = 0;
@@ -540,6 +543,7 @@ static void *net_thread(void *arg)
         send_hello();
         send_features();
         cursor_set(0, 0, 0);    /* hidden until this sender sends an 'M' */
+        pend_len = 0;           /* never splice pieces across sessions */
 
         while (s_run) {
             uint8_t hdr[5];
@@ -570,7 +574,32 @@ static void *net_thread(void *arg)
             /* whatever it was, something arrived: the sender is awake */
             mark_rx();
 
-            if (hdr[0] == 'J') {
+            if (hdr[0] == 'j' || (hdr[0] == 'J' && pend_len > 0)) {
+                /* append this piece; a 'J' completes the frame */
+                if (pend_len + len > MAX_PAYLOAD) {
+                    fprintf(stderr, "net: fragmented frame too large, dropping link\n");
+                    break;
+                }
+                if (pend_len + len > pend_cap) {
+                    size_t nc = pend_cap ? pend_cap : 128 * 1024;
+                    uint8_t *nb;
+                    while (nc < pend_len + len) nc *= 2;
+                    nb = realloc(pend, nc);
+                    if (!nb) break;
+                    pend = nb; pend_cap = nc;
+                }
+                memcpy(pend + pend_len, scratch, len);
+                pend_len += len;
+                if (hdr[0] == 'J') {
+                    uint8_t *tb; size_t tc;
+                    pthread_mutex_lock(&s_frame_mx);
+                    tb = s_frame; tc = s_frame_cap;
+                    s_frame = pend; s_frame_cap = pend_cap; s_frame_len = pend_len;
+                    pend = tb; pend_cap = tc; pend_len = 0;
+                    s_seq++;
+                    pthread_mutex_unlock(&s_frame_mx);
+                }
+            } else if (hdr[0] == 'J') {
                 uint8_t *tb; size_t tc;
                 pthread_mutex_lock(&s_frame_mx);
                 tb = s_frame; tc = s_frame_cap;
@@ -594,6 +623,23 @@ static void *net_thread(void *arg)
                     take_preference(scratch + 2, host, port);
             }
             else if (hdr[0] == 'M' && len >= 5) {
+                /* Arrival stats while the pointer moves: gaps under 1 s
+                 * are motion (the sender sends only on change), longer
+                 * ones are the mouse resting. Logged every 10 s of it. */
+                static uint32_t last_m, win_start, worst, n, slow;
+                uint32_t t = now_ms(), gap = t - last_m;
+                if (last_m && gap < 1000) {
+                    if (!win_start) win_start = t;
+                    n++;
+                    if (gap > worst) worst = gap;
+                    if (gap > 50) slow++;
+                    if (t - win_start >= 10000) {
+                        fprintf(stderr, "cursor: %u M in motion, worst gap %u ms, %u over 50 ms\n",
+                                n, worst, slow);
+                        win_start = 0; n = worst = slow = 0;
+                    }
+                }
+                last_m = t;
                 cursor_set((scratch[0] << 8) | scratch[1],
                            (scratch[2] << 8) | scratch[3], scratch[4] & 1);
             } else if (hdr[0] == 'I' && len >= 8) {
@@ -654,6 +700,7 @@ static void *net_thread(void *arg)
         }
     }
     free(scratch);
+    free(pend);
     return NULL;
 }
 

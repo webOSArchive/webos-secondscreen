@@ -63,6 +63,10 @@ size_t net_take_frame(uint8_t **buf, size_t *cap);
  * rgba (NET_CURSOR_MAX^2 * 4 bytes) and returns non-zero only if one
  * arrived since the last call. */
 #define NET_FEAT_CURSOR 0x01
+/* Frames may arrive as 'j' pieces closed by a final 'J', so the sender
+ * can slip 'M' positions in between instead of making them wait out a
+ * whole 100 KB frame (head-of-line blocking). */
+#define NET_FEAT_FRAGMENTS 0x02
 #define NET_CURSOR_MAX  64
 int net_take_cursor(int *x, int *y, int *visible);
 int net_take_cursor_image(uint8_t *rgba, int *w, int *h, int *hot_x, int *hot_y);
