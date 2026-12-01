@@ -15,6 +15,7 @@ add_executable(secondscreen-sender
     src/injector.cpp
     src/netinfo.cpp
     src/server.cpp
+    src/vdd.cpp
 )
 
 target_compile_definitions(secondscreen-sender PRIVATE

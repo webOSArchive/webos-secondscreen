@@ -5,7 +5,8 @@ struct ServerOptions {
     uint16_t port = 5959;
     int fps = 25;
     double quality = 0.6;
-    int displayIndex = 0;  // mirror this display (see --list-displays)
+    bool mirror = false;   // mirror even when a VDD second screen exists
+    int displayIndex = 0;  // the display to mirror (see --list-displays)
     bool dryRun = false;
 };
 

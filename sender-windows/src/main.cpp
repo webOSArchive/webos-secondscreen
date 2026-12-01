@@ -10,11 +10,13 @@
 #include <shlobj.h>
 #include <timeapi.h>
 
+#include "canvas.h"
 #include "capture.h"
 #include "cursor.h"
 #include "log.h"
 #include "netinfo.h"
 #include "server.h"
+#include "vdd.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -24,11 +26,11 @@
 static void usage() {
     printf(
         "usage: secondscreen-sender [options]\n"
-        "Mirrors a display to a webOS TouchPad running webOS Second Screen.\n"
+        "Streams a second screen (the Virtual Display Driver monitor, set to 1024x768) to a\n"
         "  --port N          listen port (default 5959)\n"
         "  --fps N           capture frame-rate cap (default 25)\n"
         "  --quality Q       JPEG quality 0.0-1.0 (default 0.6)\n"
-        "  --display N       mirror display index N (default 0, the primary; see --list-displays)\n"
+        "  --mirror          mirror the primary display even if a second screen exists\n"
         "  --dry-run         log touch/key injection instead of performing it\n"
         "  --list-displays   list capturable displays and exit\n"
         "  --cursor-sheet F  (developer) render the standard pointers as the receiver would, to PNG F\n");
@@ -66,7 +68,11 @@ int wmain(int argc, wchar_t** argv) {
         if (a == L"--port") o.port = uint16_t(_wtoi(value().c_str()));
         else if (a == L"--fps") o.fps = std::max(1, _wtoi(value().c_str()));
         else if (a == L"--quality") o.quality = std::min(1.0, std::max(0.0, _wtof(value().c_str())));
-        else if (a == L"--display" || a == L"--mirror") o.displayIndex = _wtoi(value().c_str());
+        else if (a == L"--mirror") o.mirror = true;
+        else if (a == L"--display") {
+            o.mirror = true;
+            o.displayIndex = _wtoi(value().c_str());
+        }
         else if (a == L"--dry-run") o.dryRun = true;
         else if (a == L"--list-displays") list = true;
         else if (a == L"--cursor-sheet") sheet = value();
@@ -123,6 +129,20 @@ int wmain(int argc, wchar_t** argv) {
             printf("(all LAN addresses: %s)\n", all.c_str());
         }
     }
-    logMsg("mirroring display index %d", o.displayIndex);
+    if (o.mirror) {
+        logMsg("mirroring display index %d", o.displayIndex);
+    } else if (auto d = findVirtualDisplay()) {
+        // Set it up now rather than at the first connection, so it is
+        // already 1024x768 while the user arranges windows on it.
+        bool ok = ensureVirtualDisplayMode(kCanvasW, kCanvasH);
+        d = findVirtualDisplay();
+        if (d)
+            logMsg("second screen: %s \"%s\" %ldx%ld at (%ld,%ld)%s", toUtf8(d->gdiName).c_str(),
+                   toUtf8(d->monitorName).c_str(), d->desktop.right - d->desktop.left,
+                   d->desktop.bottom - d->desktop.top, d->desktop.left, d->desktop.top,
+                   ok ? "" : " (could not set 1024x768)");
+    } else {
+        logMsg("no Virtual Display Driver monitor; mirroring display index %d", o.displayIndex);
+    }
     runServer(o);
 }

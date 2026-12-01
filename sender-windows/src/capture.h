@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -54,7 +55,10 @@ private:
 
 class CaptureEngine {
 public:
-    CaptureEngine(int fps, std::wstring gdiName, bool cursorInFrames);
+    /// resolve() names the display to capture (its \\.\DISPLAYn). It is asked
+    /// again whenever that display disappears, so a monitor that comes back
+    /// under a new name (a VDD reload) is picked up inside the session.
+    CaptureEngine(int fps, std::function<std::wstring()> resolve, bool cursorInFrames);
     ~CaptureEngine();
 
     /// Opens the duplication synchronously (so a failure is reported to the
@@ -81,7 +85,8 @@ private:
     bool cursorMoved();
 
     const int intervalMs_;
-    const std::wstring gdiName_;
+    std::function<std::wstring()> resolve_;
+    std::wstring gdiName_;  // start() and then the capture thread only
     std::atomic<bool> cursorInFrames_;
     std::mutex lastLock_;
     Frame last_;  // the newest image, for re-sending

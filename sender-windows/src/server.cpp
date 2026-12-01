@@ -13,6 +13,7 @@
 #include "injector.h"
 #include "log.h"
 #include "netinfo.h"
+#include "vdd.h"
 
 #include <atomic>
 #include <cctype>
@@ -601,21 +602,40 @@ void runServer(const ServerOptions& opts) {
         tuneClientSocket(cfd);
 
         bool unproductive = true;
-        auto displays = listDisplays();
-        if (opts.displayIndex < 0 || size_t(opts.displayIndex) >= displays.size()) {
-            logMsg("capture start failed: display index %d out of range (%zu available)", opts.displayIndex,
-                   displays.size());
+        // The second screen when there is one (unless told to mirror),
+        // decided per session so a VDD monitor added or removed since the
+        // last one is noticed. Its \\.\DISPLAYn changes on every driver
+        // reload, so it is looked up by monitor name each time capture asks.
+        std::function<std::wstring()> resolve;
+        const char* what = "mirroring";
+        if (!opts.mirror && findVirtualDisplay()) {
+            what = "second screen";
+            resolve = [] {
+                ensureVirtualDisplayMode(kCanvasW, kCanvasH);
+                auto d = findVirtualDisplay();
+                return d ? d->gdiName : std::wstring();
+            };
         } else {
-            const DisplayInfo& d = displays[size_t(opts.displayIndex)];
-            CaptureEngine capture(opts.fps, d.gdiName, /*cursorInFrames=*/true);
+            const int idx = opts.displayIndex;
+            resolve = [idx] {
+                auto ds = listDisplays();
+                if (idx < 0 || size_t(idx) >= ds.size()) {
+                    logMsg("display index %d out of range (%zu available)", idx, ds.size());
+                    return std::wstring();
+                }
+                return ds[size_t(idx)].gdiName;
+            };
+        }
+        {
+            CaptureEngine capture(opts.fps, resolve, /*cursorInFrames=*/true);
             std::string err;
             if (!capture.start(err)) {
                 logMsg("capture start failed: %s", err.c_str());
             } else {
                 RECT r = capture.desktopRect();
                 RECT fit = fitRect(r.right - r.left, r.bottom - r.top);
-                logMsg("capturing %s %ldx%ld -> %ldx%ld", toUtf8(d.gdiName).c_str(), r.right - r.left,
-                       r.bottom - r.top, fit.right - fit.left, fit.bottom - fit.top);
+                logMsg("%s: capturing %ldx%ld at (%ld,%ld) -> %ldx%ld", what, r.right - r.left, r.bottom - r.top,
+                       r.left, r.top, fit.right - fit.left, fit.bottom - fit.top);
                 Injector injector([&capture] { return capture.desktopRect(); }, opts.dryRun);
                 SessionResult res = ClientSession(cfd, capture, encoder, injector).run();
                 capture.stop();

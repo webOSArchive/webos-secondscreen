@@ -120,9 +120,9 @@ struct CaptureEngine::Dup {
     ComPtr<ID3D11Texture2D> staging;
 };
 
-CaptureEngine::CaptureEngine(int fps, std::wstring gdiName, bool cursorInFrames)
+CaptureEngine::CaptureEngine(int fps, std::function<std::wstring()> resolve, bool cursorInFrames)
     : intervalMs_(std::max(1, 1000 / std::max(1, fps))),
-      gdiName_(std::move(gdiName)),
+      resolve_(std::move(resolve)),
       cursorInFrames_(cursorInFrames) {}
 
 CaptureEngine::~CaptureEngine() { stop(); }
@@ -145,6 +145,11 @@ RECT CaptureEngine::desktopRect() const {
 
 bool CaptureEngine::start(std::string& err) {
     dup_ = std::make_unique<Dup>();
+    gdiName_ = resolve_();
+    if (gdiName_.empty()) {
+        err = "no display to capture";
+        return false;
+    }
     bool gone = false;
     if (!open(err, gone)) return false;
     thread_ = std::thread(&CaptureEngine::loop, this);
@@ -172,16 +177,28 @@ bool CaptureEngine::open(std::string& err, bool& displayGone) {
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput> output;
     DXGI_OUTPUT_DESC od{};
-    ComPtr<IDXGIAdapter1> a;
-    for (UINT ai = 0; !output && f->EnumAdapters1(ai, &a) != DXGI_ERROR_NOT_FOUND; ai++) {
-        ComPtr<IDXGIOutput> o;
-        for (UINT oi = 0; a->EnumOutputs(oi, &o) != DXGI_ERROR_NOT_FOUND; oi++) {
-            o->GetDesc(&od);
-            if (od.AttachedToDesktop && gdiName_ == od.DeviceName) {
-                adapter = a;
-                output = o;
-                break;
+    auto find = [&] {
+        ComPtr<IDXGIAdapter1> a;
+        for (UINT ai = 0; !output && f->EnumAdapters1(ai, &a) != DXGI_ERROR_NOT_FOUND; ai++) {
+            ComPtr<IDXGIOutput> o;
+            for (UINT oi = 0; a->EnumOutputs(oi, &o) != DXGI_ERROR_NOT_FOUND; oi++) {
+                o->GetDesc(&od);
+                if (od.AttachedToDesktop && gdiName_ == od.DeviceName) {
+                    adapter = a;
+                    output = o;
+                    break;
+                }
             }
+        }
+    };
+    find();
+    if (!output) {
+        // Gone under this name: ask whether it is back under another.
+        std::wstring now = resolve_();
+        if (!now.empty() && now != gdiName_) {
+            logMsg("capture: display %s is now %s", toUtf8(gdiName_).c_str(), toUtf8(now).c_str());
+            gdiName_ = now;
+            find();
         }
     }
     if (!output) {
@@ -270,7 +287,8 @@ void CaptureEngine::loop() {
                 ULONGLONG now = GetTickCount64();
                 if (gone) {
                     if (!goneSince) goneSince = now;
-                    if (now - goneSince > 5000) {
+                    // 15 s: a VDD reload takes ~4 s to bring the monitor back.
+                    if (now - goneSince > 15000) {
                         logMsg("capture: %s; giving up", err.c_str());
                         mailbox.close();
                         return;
