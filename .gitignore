@@ -2,3 +2,4 @@ sender/.build/
 .DS_Store
 sender/dist/
 HANDOFF.md
+sender-windows/build/

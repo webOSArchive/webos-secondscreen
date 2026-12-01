@@ -155,6 +155,13 @@ new bug reports or backlog demand.
 
 ## Future ideas / backlog
 
+- **Mac sender: wake the frame loop when the client goes.** On a static
+  screen `ClientSession.run()` sits out the rest of its 3 s mailbox wait
+  after the reader sees the client close, so a redialling receiver waits
+  in the backlog. The Windows sender fixed this by having the reader wake
+  the mailbox (measured: the session ends 0.3 s after the client closes,
+  not ~3 s). Port it.
+
 - **Dirty-rect JPEG tiles** (deferred by the user at 0.5.0: revisit only
   if the pointer doesn't hold up in real use). Sending only changed
   regions would cut frame bytes, and with them the remaining 50–120 ms
