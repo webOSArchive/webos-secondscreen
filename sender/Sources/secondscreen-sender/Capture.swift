@@ -86,6 +86,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     private let queue = DispatchQueue(label: "secondscreen.capture")
     private let fps: Int
     private let target: CaptureTarget
+    /// False once the receiver draws the pointer itself (protocol v3 `F`).
+    /// Read by streamConfig(), so the stream and snapshot() agree.
+    private var cursorInFrames = true
 
     init(fps: Int, target: CaptureTarget) {
         self.fps = fps
@@ -155,8 +158,28 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.queueDepth = 6
-        cfg.showsCursor = true
+        cfg.showsCursor = cursorInFrames
         return cfg
+    }
+
+    /// Stop (or resume) baking the pointer into frames mid-stream. The
+    /// stream only reports changes, so a static screen would keep showing
+    /// the baked pointer next to the receiver's own until something moved:
+    /// once the new configuration is live, push a fresh screenshot through
+    /// the mailbox so the session sends a clean frame straight away.
+    func setCursorInFrames(_ on: Bool) {
+        cursorInFrames = on
+        guard let s = stream else { return }
+        s.updateConfiguration(streamConfig()) { err in
+            if let err {
+                log("capture: cursor \(on ? "on" : "off") failed: \(err.localizedDescription)")
+                return
+            }
+            log("capture: cursor \(on ? "baked into frames" : "left to the receiver")")
+            DispatchQueue.global().async {
+                if let pb = self.snapshot() { self.mailbox.put(pb) }
+            }
+        }
     }
 
     /// One frame of whatever is on screen now, changed or not — the stream

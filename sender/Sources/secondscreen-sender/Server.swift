@@ -117,6 +117,11 @@ final class ClientSession {
     // it passes into readFull both run there), so they need no lock.
     private var lastClientRx = Date()
     private var heartbeatArmed = false
+    // Protocol v3 cursor overlay: started by the reader thread on `F`,
+    // stopped by run() when the session ends.
+    private let cursorLock = NSLock()
+    private var cursorRelay: CursorRelay?
+    private var sessionOver = false
 
     private func sendFramed(_ type: UInt8, _ payload: Data) -> Bool {
         sendLock.lock()
@@ -167,6 +172,11 @@ final class ClientSession {
                     heartbeatArmed = true
                     log("client sends heartbeats; dead-client detection armed")
                 }
+            case UInt8(ascii: "F") where payload.count >= 4:
+                // v3 feature bits. CURSOR: the receiver draws the pointer
+                // over the last frame, so stop baking it into the video and
+                // stream its position and image instead.
+                if payload[3] & 0x01 != 0 { startCursorOverlay() }
             case UInt8(ascii: "Q"):
                 // Discovery probe: a receiver that found us by sweeping the
                 // subnet asking us to prove we're a second-screen sender.
@@ -207,6 +217,20 @@ final class ClientSession {
         }
         // wake the sender loop if it's blocked on a quiet screen
         shutdown(fd, SHUT_RDWR)
+    }
+
+    private func startCursorOverlay() {
+        cursorLock.lock()
+        defer { cursorLock.unlock() }
+        guard cursorRelay == nil, !sessionOver else { return }
+        let relay = CursorRelay(displayID: capture.display.displayID,
+                                contentW: capture.outW, contentH: capture.outH) {
+            [weak self] type, payload in self?.sendFramed(type, payload) ?? false
+        }
+        cursorRelay = relay
+        capture.setCursorInFrames(false)
+        relay.start()
+        log("client draws its own cursor; streaming pointer position instead")
     }
 
     /// What we are, and what we want from the client. A pre-v2 receiver drains
@@ -292,6 +316,10 @@ final class ClientSession {
             }
         }
         shutdown(fd, SHUT_RDWR)  // unblock the reader thread if it's still in recv
+        cursorLock.lock()
+        sessionOver = true
+        cursorRelay?.stop()
+        cursorLock.unlock()
         log("client dropped (\(sent) frames sent)")
         return SessionResult(framesSent: sent, captureEnded: captureEnded)
     }
